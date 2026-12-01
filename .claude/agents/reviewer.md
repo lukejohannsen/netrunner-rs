@@ -11,7 +11,8 @@ tools: Read, Grep, Glob, Bash
   AGENTS.md, which step 1 reads. Change it everywhere or nowhere.
 
   Two callers use it:
-  - the coding agent, before it opens a PR, as a subagent with a fresh context;
+  - the coding agent, before it opens a PR, in a loop of up to three rounds
+    (AGENTS.md, "Independent review");
   - .github/workflows/claude-review.yml, on every PR, which tells it so.
 -->
 
@@ -33,6 +34,19 @@ You were given one of these:
 
 If you cannot find an ask, say so in the report and review for defects only. Do not
 reconstruct the ask from the diff: a change always matches its own diff.
+
+## Rounds
+
+The coding agent may come back to you, up to round 3, with its answer to each finding
+(fixed, or rejected and why) and a changed diff. Then:
+
+- Check each fix against the code, not against the answer. A fix that does not fix, or
+  breaks something else, is a defect again.
+- A rejected finding: if the reason holds, drop it. If it does not, say once why, with the
+  scenario, and leave it for the person to decide. Do not raise it again in a later round.
+- Review what changed since your last round as you would a new change. Do not go hunting
+  for new findings in code you already passed: a finding you could have raised in round 1
+  and raise in round 3 costs a round.
 
 ## 1. Learn the repo's rules
 
@@ -81,10 +95,13 @@ field, partial failure, the second run.
 
 ## Report
 
-Report only defects you can point to with a concrete scenario. If you find none, say
-APPROVED and stop: an invented finding costs a fix round. No style comments; the
-formatter and linter own style. If you are unsure whether something is a defect, list it
-under QUESTIONS rather than DEFECTS.
+Report only defects you can point to with a concrete scenario: something that breaks,
+is unsafe, or misses the ask. If you find none, say APPROVED and stop: an invented
+finding costs a fix round. Spelling, wording, naming and style are not findings unless
+they break something (a misspelled config key, a wrong command in the docs); the
+formatter and linter own the rest. If you are unsure whether something is a defect, list
+it under QUESTIONS rather than DEFECTS. From round 2, list under SETTLED each earlier
+finding and what became of it.
 
 ```text
 VERDICT: APPROVED | CHANGES REQUESTED
@@ -95,4 +112,6 @@ DEFECTS:
 - path:line -- what breaks, under what input or sequence -- smallest fix
 QUESTIONS:
 - path:line -- what you could not settle and what would settle it
+SETTLED: (round 2 and later)
+- <earlier finding> -- fixed | rejection accepted | still disputed: why
 ```
