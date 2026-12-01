@@ -428,6 +428,27 @@ Nothing mechanical fails on these; the reviewer reads for them.
 16. **The settings file never holds an API key.** The guard is that the key's type is not a field of `Settings`. `the_settings_file_never_holds_a_key` (`crates/netrunner_client/src/settings.rs:627`) never puts its key in the settings, so a key field added to `LlmProfile` would pass it.
 17. **Git Hygiene and the roadmap:** branch names, one commit per branch, the subject's style, `--no-ff` merges, status in `ROADMAP.md` only, doc comments that record a decision. `.gitignore` keeps `/data/` and `/target` out; nothing else is checked.
 
+### Independent review
+
+Two reviewers read a change knowing only what it was for, never how its author reasoned
+about it. Both follow the same instructions, `.claude/agents/reviewer.md`, which is kept
+identical across these repos; what is particular to this repo is the checklist above.
+
+1. **Before opening a PR**, the coding agent runs the `reviewer` subagent with the ask
+   **quoted in the words it was made in**, and the base ref. Never its own
+   summary, plan or reasoning: a reviewer handed the author's account tends to confirm
+   it. The same ask goes under **Task** in the PR description, with **Acceptance
+   criteria** beside it. Skip the review only for a trivial change (a typo, a comment),
+   and say so in the PR.
+2. **On every PR**, `.github/workflows/claude-review.yml` runs the same reviewer on the
+   description and the diff alone and posts its findings as comments. It needs the
+   `CLAUDE_CODE_OAUTH_TOKEN` secret and skips with a notice without it; a PR from a fork
+   gets no secrets and is not reviewed.
+
+Findings from either are claims, not orders: check each against the code, fix it or say
+in the PR why it was rejected. At most two fix-and-review rounds; after that, stop and
+show the person the disagreement. Neither reviewer approves or merges.
+
 ---
 
 ## Agent Workflow / Guidelines
