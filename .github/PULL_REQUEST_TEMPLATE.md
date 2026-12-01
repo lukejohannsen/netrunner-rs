@@ -30,6 +30,8 @@ started. Tick a line only when Verification shows it holds. -->
 
 <!-- What you ran and what it showed: the gate's output, tests, screenshots. -->
 
+Pre-PR review: <verdict> after <N> rounds at <commit>
+
 ## Not verified
 
 <!-- What you could not run or try, and why. "Nothing" is an answer. -->
