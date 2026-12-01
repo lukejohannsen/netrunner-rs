@@ -1423,7 +1423,7 @@ pub(crate) fn score_costs(state: &GameState, registry: &CardRegistry, install: I
 
 /// Every additional cost to rez the Corp install `install` (Hacktivist
 /// Meeting), each with the card that imposes it and that card's install,
-/// as [`score_costs`] has them: the payer is the Corp. Public for the
+/// as `score_costs` has them: the payer is the Corp. Public for the
 /// bots, which read what a current adds to a rez (Phase 5 §83).
 pub fn rez_costs(state: &GameState, registry: &CardRegistry, install: InstallId) -> Vec<(Cost, CardId, Option<InstallId>)> {
     let Some(target) = Target::corp_install(state, registry, install) else { return Vec::new() };
