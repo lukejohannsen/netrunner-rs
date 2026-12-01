@@ -366,6 +366,10 @@ work. Use `gh` to open a PR when a change wants review before it lands, when it
 is large enough that the diff is the discussion, or when the user asks. PR title
 and body follow the commit rules above — the body is the commit body, since that
 is where the numbers are. `gh` needs `gh auth login` first, which is interactive.
+The body fills `.github/PULL_REQUEST_TEMPLATE.md` with its headings unchanged:
+`## Task` quotes the ask and `## Acceptance criteria` lists what done means,
+because a reviewer checks the change against those two. `gh pr create --body`
+skips the template, so a body written there copies its headings.
 
 ---
 
