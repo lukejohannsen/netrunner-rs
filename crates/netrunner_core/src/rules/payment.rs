@@ -417,6 +417,14 @@ impl Class {
     }
 }
 
+/// Why `plan` settled on nothing: the payer has a question to answer, or
+/// gave an answer to it the payment cannot be made with.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Unplanned {
+    Ask(Question),
+    Refused { answer: u32, question: Question },
+}
+
 /// What `plan` settled on: how much from which pool, the credit pool last
 /// and always present, and how many of the payer's answers it took to get
 /// there — one action can ask more than once, and the next payment's
@@ -449,14 +457,21 @@ pub(crate) struct Planned {
 /// uncovered — so every number in it is a payment that can be made, and
 /// the last class is never asked about. `chosen` is what the payer has
 /// already answered for this payment, in order; a number outside the range
-/// is asked for again. A range that does not fit a `ChooseNumber`
+/// is refused (`Unplanned::Refused`), as every other answer to a payment's
+/// question that does not fit is. It used to be asked for again, and an
+/// answer is positional: the replay that asks (`engine::settle_payment`)
+/// appends the next answer behind the one refused, so a question re-asked
+/// over an answer it will not take is asked for ever — the engine's search
+/// for a way through recursed until a planner's game overflowed its stack
+/// (Phase 5, seed 6, game 2038: a sample whose stack priced Code Siphon's
+/// install at 2 answering the 1 the real one parked on). A range that does not fit a `ChooseNumber`
 /// (`MAX_CHOSEN_NUMBER`) is cut to it, and one that cannot be — the fewest
 /// the class must give is more than a number can say — is not asked: the
 /// classes go in table order, as two pools of one class do. No pool in the
 /// game holds thirty credits another class cannot cover.
 ///
 /// Pure: `entries` in, a plan out. `sources` and `class_of` read the state.
-pub(crate) fn plan(entries: &[(Source, Class)], amount: u32, chosen: &[u32]) -> Result<Planned, Question> {
+pub(crate) fn plan(entries: &[(Source, Class)], amount: u32, chosen: &[u32]) -> Result<Planned, Unplanned> {
     let cap = crate::rules::action_mask::MAX_CHOSEN_NUMBER;
     let mut left: Vec<(Source, &Class)> = entries.iter().filter(|(source, _)| source.pool != Pool::Wallet).map(|(s, c)| (*s, c)).collect();
     let mut spent: Vec<(Pool, u32)> = Vec::new();
@@ -480,9 +495,10 @@ pub(crate) fn plan(entries: &[(Source, Class)], amount: u32, chosen: &[u32]) -> 
             let question = Question { pool: left[asked[0]].0.pool, min: fewest, max: asked_holds.min(remaining).min(cap) };
             match answers.next() {
                 Some(&number) if (question.min..=question.max).contains(&number) => (asked, number),
-                // No answer yet, or one the payment cannot be made with —
-                // which is put again rather than bent into range.
-                _ => return Err(question),
+                // One the payment cannot be made with is refused, never
+                // bent into range and never put again over itself.
+                Some(&number) => return Err(Unplanned::Refused { answer: number, question }),
+                None => return Err(Unplanned::Ask(question)),
             }
         };
         for &i in &take {
@@ -1133,7 +1149,10 @@ pub(crate) fn pay_from(
         return Err(RulesError::NotEnoughCredits { side, available: total, requested: amount });
     }
     let entries: Vec<(Source, Class)> = sources.iter().map(|source| (*source, class_of(state, registry, side, source.pool))).collect();
-    let planned = plan(&entries, amount, &state.payment_answers).map_err(|question| RulesError::PaymentChoiceNeeded { side, amount, question: Ask::Pools(question) })?;
+    let planned = plan(&entries, amount, &state.payment_answers).map_err(|unplanned| match unplanned {
+        Unplanned::Ask(question) => RulesError::PaymentChoiceNeeded { side, amount, question: Ask::Pools(question) },
+        Unplanned::Refused { answer, question } => RulesError::ChosenNumberOutOfRange { amount: answer, min: question.min, max: question.max },
+    })?;
     state.payment_answers.drain(..planned.answers_used);
 
     let mut events = Vec::new();
@@ -1430,7 +1449,7 @@ mod tests {
 
     // `plan` is pure, so its rules are pinned here without an engine.
 
-    fn spend(planned: Result<Planned, Question>) -> Result<Vec<(Pool, u32)>, Question> {
+    fn spend(planned: Result<Planned, Unplanned>) -> Result<Vec<(Pool, u32)>, Unplanned> {
         planned.map(|planned| planned.spend)
     }
     fn words(list: &[PaysFor]) -> Breadth {
@@ -1475,8 +1494,8 @@ mod tests {
         assert_eq!(spend(plan(&[bad_publicity(2), run_credits(5), wallet(1)], 3, &[])), Ok(vec![(Pool::BadPublicity, 2), (Pool::Run, 1), (Pool::Wallet, 0)]));
     }
 
-    fn ask(pool: Pool, min: u32, max: u32) -> Question {
-        Question { pool, min, max }
+    fn ask(pool: Pool, min: u32, max: u32) -> Unplanned {
+        Unplanned::Ask(Question { pool, min, max })
     }
 
     #[test]
@@ -1528,10 +1547,12 @@ mod tests {
     }
 
     #[test]
-    fn a_number_outside_the_range_is_asked_for_again_and_the_plan_still_ends() {
+    fn a_number_outside_the_range_is_refused_not_asked_for_again() {
         let table = [azimat(2), run_credits(5), wallet(3)];
-        assert_eq!(plan(&table, 6, &[0]), Err(ask(AZIMAT, 1, 2)), "0 would leave a credit nobody can pay");
-        assert_eq!(plan(&table, 6, &[3]), Err(ask(AZIMAT, 1, 2)), "more than the pool holds");
+        let refused = |answer| Err(Unplanned::Refused { answer, question: Question { pool: AZIMAT, min: 1, max: 2 } });
+        assert_eq!(plan(&table, 6, &[0]), refused(0), "0 would leave a credit nobody can pay");
+        assert_eq!(plan(&table, 6, &[3]), refused(3), "more than the pool holds");
+        assert_eq!(plan(&table, 6, &[0, 1]), refused(0), "an answer behind it does not make it fit");
     }
 
     #[test]

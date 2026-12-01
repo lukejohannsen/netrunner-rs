@@ -3257,14 +3257,16 @@ pub fn evaluate_effect(
                 // "Must pay, if able" (Tollbooth): accepted for the player
                 // when it can be paid, declined when it cannot. A payment
                 // that must ask how to split itself asks, by replay, as
-                // any accept's would.
+                // any accept's would — and an answer that question refuses
+                // is the replay's to refuse, not a payment that could not
+                // be made: declined, it would leave the answer unread.
                 let mut paying = state.clone();
                 return match crate::rules::pending_choice::resolve_accept(&mut paying, registry, None) {
                     Ok(events) => {
                         *state = paying;
                         Ok(events)
                     }
-                    Err(asked @ RulesError::PaymentChoiceNeeded { .. }) => Err(asked),
+                    Err(asked @ (RulesError::PaymentChoiceNeeded { .. } | RulesError::ChosenNumberOutOfRange { .. })) => Err(asked),
                     Err(_) => crate::rules::pending_choice::resolve_decline(state, registry),
                 };
             }

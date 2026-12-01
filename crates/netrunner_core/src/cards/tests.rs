@@ -7409,6 +7409,42 @@ mod system_gateway {
         }
     }
 
+    /// A parked question is answered by replaying the action, and an answer
+    /// is positional. When the replay asks the question with a range the
+    /// answer does not fit — which a bot's sample does, its hidden cards
+    /// guessed after the real game parked — the answer is refused. It used
+    /// to be asked for again with the refused answer still at the head of
+    /// the list, so the search for a way through appended one answer after
+    /// another behind it and overflowed the stack: a planner Runner's game
+    /// on seed 6 (Phase 5), Code Siphon's install priced at 1 by the game
+    /// and at 2 by the sample's stack.
+    #[test]
+    fn an_answer_the_replayed_question_will_not_take_is_refused_not_asked_again_for_ever() {
+        let registry = sg_registry();
+        let before = overclock_run_with_azimat_accessing_a_pad_campaign(&registry);
+        let trash = PlayerAction::TrashAccessedCard { card_id: CardId("pad_campaign".to_string()) };
+        let mut parked = act(before, &registry, trash);
+        // The question as parked: how many of Azimat's 2, from 0, since the
+        // run's 5 could pay all 4.
+        let azimat = crate::rules::Pool::Hosted(parked.runner.rig[0].install_id);
+        assert_eq!(
+            parked.pending_payment.as_ref().map(|payment| payment.question.clone()),
+            Some(crate::rules::PaymentAsk::Pools(crate::rules::PaymentQuestion { pool: azimat, min: 0, max: 2 }))
+        );
+        // A state the question was not asked on: the run holds 3, so the
+        // replay needs at least 1 of Azimat's.
+        parked.active_run.as_mut().expect("the run is on").bonus_run_credits = 3;
+
+        assert_eq!(
+            apply_action(&parked, &registry, PlayerAction::ChooseNumber { amount: 0 }).unwrap_err(),
+            crate::rules::RulesError::ChosenNumberOutOfRange { amount: 0, min: 1, max: 2 },
+            "the parked range admitted 0; the replay's does not, and says so"
+        );
+        let (paid, _) = apply_action(&parked, &registry, PlayerAction::ChooseNumber { amount: 1 }).expect("1 fits both ranges");
+        assert!(paid.pending_payment.is_none() && paid.payment_answers.is_empty());
+        assert_eq!(paid.runner.rig[0].counters, 1);
+    }
+
     // Recurring credits are a declaration (`CardDefinition::
     // recurring_credits`, Comprehensive Rules 1.10.5): placed when the card
     // becomes active, refilled as a step of the turn.
