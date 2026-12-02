@@ -1475,6 +1475,9 @@ By mechanism, random's uses on seed 2 / seed 3, the planner 0 / 0:
   Outage (23 / 33), Scarcity of Resources (9 / 15), Net Celebrity (10 / 8)
   and Enhanced Login Protocol (2 / 2); Rolling Brownout, Traffic Jam and
   Hacktivist Meeting are read and stay unplayed, and sixteen are not read.
+  **Since Phase 5 §85 (2 December 2026)** three more: Manhunt (17 / 18),
+  Death and Taxes (17 / 23) and Housekeeping (9 / 8), on the 198 games a
+  seed that deal their decks; Kill Switch is read and played once.
 - **Run events (28).** *Run (17)*: Eye for an Eye (37 / 40), Leave No
   Trace (30 / 24), Reboot (25 / 26), Rip Deal (18 / 18), Burner (16 / 17),
   Recon (19 / 13), Credit Crash (12 / 15), Exploratory Romp (8 / 17),

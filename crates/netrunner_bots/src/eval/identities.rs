@@ -142,6 +142,23 @@ impl Pays {
     }
 }
 
+impl Pays {
+    /// What these pays are worth to the Corp at `w`'s rates, as a
+    /// lockdown's are read (`corp::lockdown_tax`, §58): the Runner's
+    /// credits at the rate the Corp reads them, a point of damage at the
+    /// rate the Runner fears a trap's, a point of core damage at its
+    /// weight, and a tag at what the Runner pays to be rid of it, a click
+    /// and 2[credit] (CR 5.2.7g, the basic action).
+    pub fn to_corp(self, w: &Weights) -> f64 {
+        let tag = w.click_weight + 2.0 * w.opponent_credit_weight;
+        -f64::from(self.runner_credits) * w.opponent_credit_weight
+            + f64::from(self.corp_credits) * w.own_credit_weight
+            + f64::from(self.damage - self.core_damage) * w.known_trap_damage_weight
+            + f64::from(self.core_damage) * w.core_damage_weight
+            + f64::from(self.tags) * tag
+    }
+}
+
 /// The moment a reading is asked about: the server the run breaches, the
 /// cards its breach accesses, and the card being accessed if the moment
 /// is one access.
@@ -152,6 +169,10 @@ struct At {
     /// What the Runner will have to pay a cost the moment offers it — the
     /// run's credits after its breaks, at a leaf.
     runner_credits: u32,
+    /// Whose card the moment is about, where a reading knows it (a Runner
+    /// install, for Death and Taxes' "whenever the Runner installs a
+    /// card"). `None` everywhere else, and a `when` that asks is not met.
+    whose: Option<Side>,
 }
 
 #[derive(Clone, Copy)]
@@ -172,9 +193,9 @@ pub(super) fn run_success(state: &GameState, registry: &CardRegistry, run: &RunS
     let server = run.redirect_on_approach.unwrap_or(run.server);
     let promised = rider_accesses(run, server) + rig_breach_accesses(state, registry, server);
     let credits = state.runner.resources.credits.0;
-    let breach = heard(state, registry, &[Trigger::OnBreach], &At { server, accesses: breach_accesses(state, run, server, promised), accessing: None, runner_credits: credits });
+    let breach = heard(state, registry, &[Trigger::OnBreach], &At { server, accesses: breach_accesses(state, run, server, promised), accessing: None, runner_credits: credits, whose: None });
     let accesses = breach_accesses(state, run, server, promised + breach.accesses);
-    let after = heard(state, registry, &[Trigger::OnSuccessfulRun, Trigger::OnRunEnded], &At { server, accesses, accessing: None, runner_credits: credits });
+    let after = heard(state, registry, &[Trigger::OnSuccessfulRun, Trigger::OnRunEnded], &At { server, accesses, accessing: None, runner_credits: credits, whose: None });
     // The breach's own added accesses are the reading's; what its triggers
     // pay besides is counted with the rest.
     breach.add(after)
@@ -193,7 +214,72 @@ pub(super) fn run_success(state: &GameState, registry: &CardRegistry, run: &RunS
 /// turn the Corp's line plans, so it was priced as a click spent for
 /// nothing and the planner never played SYNC Rerouting or Argus
 /// Crackdown on a pass of the full pool, where random seats did.
+///
+/// A current in the play area is not read here: it lasts for turns, not
+/// for one run, and `currents_on_a_runner_turn` reads it over its life
+/// (stage 2 of the currents).
 pub(super) fn lockdowns_on_the_next_run(state: &GameState, registry: &CardRegistry) -> Pays {
+    on_the_next_run(state, registry, false)
+}
+
+/// What the Corp's currents in play print about one turn of the Runner's
+/// (stage 2 of the currents): the Runner's run that turn, read as
+/// `lockdowns_on_the_next_run` reads a lockdown's — on HQ and on R&D, the
+/// cheaper of the two for the Corp — and an agenda accessed.
+///
+/// **Why.** Manhunt's "the first time the Runner makes a successful run
+/// each turn, Trace[2]" was heard by the lockdown reading and priced at
+/// nothing, because nothing priced a trace; read as a lockdown it would
+/// have been one run's worth for a card that lasts four turns. Kill
+/// Switch's "whenever an agenda is accessed, Trace[3]" listens to an
+/// access, which no standing reading asked about at all.
+///
+/// The access is returned apart, because how often it comes is not a
+/// turn's question: a Corp current lasts until the Runner steals an
+/// agenda, so the access that ends it is an agenda access, and the caller
+/// reads one over the current's life. `state` should be a turn that has
+/// not begun, as `currents::toll` asks its prices, so "the first time each
+/// turn" does not read as spent from the Runner's first run to its turn's
+/// end.
+pub(super) fn currents_on_a_runner_turn(state: &GameState, registry: &CardRegistry) -> (Pays, Pays) {
+    if !state.corp.play_area.iter().any(|played| is_current(registry, &played.card)) {
+        return (Pays::default(), Pays::default());
+    }
+    let run = on_the_next_run(state, registry, true);
+    let at = At {
+        server: ServerId::RnD,
+        accesses: 1,
+        accessing: Some(Accessing { agenda: true, installed: false, rezzed: false }),
+        runner_credits: state.runner.resources.credits.0,
+        whose: None,
+    };
+    let currents = lockdowns(state).filter(|(id, _)| is_current(registry, id));
+    let access = heard_from(state, registry, currents, &[Trigger::OnAccessed], &at);
+    (run, access)
+}
+
+/// What the Corp's currents in play print about one install of the
+/// Runner's: the triggers heard the first time each turn apart from the
+/// ones heard at every install, since how many of each a turn holds is
+/// the caller's to read (`currents::triggered`). Death and Taxes' "whenever
+/// the Runner installs a card … you may gain 1[credit]" and Housekeeping's
+/// "the first time each turn the Runner installs a card, they trash 1 card
+/// from the grip".
+pub(super) fn currents_on_a_runner_install(state: &GameState, registry: &CardRegistry) -> (Pays, Pays) {
+    let at = At { server: ServerId::Hq, accesses: 0, accessing: None, runner_credits: state.runner.resources.credits.0, whose: Some(Side::Runner) };
+    let currents = || lockdowns(state).filter(|(id, _)| is_current(registry, id));
+    let first = heard_where(state, registry, currents(), &[Trigger::OnInstall], &at, &|trigger| trigger.first_each_turn);
+    let each = heard_where(state, registry, currents(), &[Trigger::OnInstall], &at, &|trigger| !trigger.first_each_turn);
+    (first, each)
+}
+
+fn is_current(registry: &CardRegistry, id: &CardId) -> bool {
+    registry.get(id).is_some_and(|def| def.subtypes.contains(&netrunner_core::dsl::CardSubtype::Current))
+}
+
+/// The run reading of the Corp's play area: its lockdowns, or its
+/// currents.
+fn on_the_next_run(state: &GameState, registry: &CardRegistry, currents: bool) -> Pays {
     if state.corp.play_area.is_empty() {
         return Pays::default();
     }
@@ -201,8 +287,9 @@ pub(super) fn lockdowns_on_the_next_run(state: &GameState, registry: &CardRegist
     [ServerId::Hq, ServerId::RnD]
         .into_iter()
         .map(|server| {
-            let at = At { server, accesses: 1, accessing: None, runner_credits: credits };
-            heard_from(state, registry, lockdowns(state), &[Trigger::OnRunStart, Trigger::OnSuccessfulRun], &at)
+            let at = At { server, accesses: 1, accessing: None, runner_credits: credits, whose: None };
+            let sources = lockdowns(state).filter(|(id, _)| is_current(registry, id) == currents);
+            heard_from(state, registry, sources, &[Trigger::OnRunStart, Trigger::OnSuccessfulRun], &at)
         })
         .min_by(|a, b| a.worth(Side::Corp).total_cmp(&b.worth(Side::Corp)))
         .unwrap_or_default()
@@ -225,7 +312,8 @@ pub(super) fn breach_denied(state: &GameState, registry: &CardRegistry, server: 
     for (id, handle) in lockdowns(state) {
         let Some(def) = registry.get(id) else { continue };
         for trigger in def.triggers.iter().filter(|trigger| trigger.trigger == Trigger::OnSuccessfulRun && trigger.subject != Some(Subject::This)) {
-            if admits(state, trigger, server, id, handle) {
+            let at = At { server, accesses: 1, accessing: None, runner_credits: state.runner.resources.credits.0, whose: None };
+            if admits(state, trigger, &at, id, handle) {
                 kept *= trigger.effects.iter().map(|effect| 1.0 - denies(effect)).product::<f64>();
             }
         }
@@ -253,14 +341,14 @@ fn denies(effect: &Effect) -> f64 {
 /// installed agenda, do 2 meat damage and give the Runner 1 tag".
 pub(super) fn on_access(state: &GameState, registry: &CardRegistry, server: ServerId, def: &CardDefinition, installed: &InstalledCard) -> Pays {
     let accessing = Accessing { agenda: def.card_type == CardType::Agenda, installed: true, rezzed: installed.rezzed };
-    heard(state, registry, &[Trigger::OnAccessed], &At { server, accesses: 1, accessing: Some(accessing), runner_credits: state.runner.resources.credits.0 })
+    heard(state, registry, &[Trigger::OnAccessed], &At { server, accesses: 1, accessing: Some(accessing), runner_credits: state.runner.resources.credits.0, whose: None })
 }
 
 /// What both identities print about the Runner trashing a card it is
 /// accessing in `server`: René "Loup" Arcemont's "the first time each turn
 /// you trash a card you are accessing, gain 1[credit] and draw 1 card".
 pub(super) fn on_trash_while_accessing(state: &GameState, registry: &CardRegistry, server: ServerId) -> Pays {
-    heard(state, registry, &[Trigger::OnTrashedFromAccess], &At { server, accesses: 1, accessing: None, runner_credits: state.runner.resources.credits.0 })
+    heard(state, registry, &[Trigger::OnTrashedFromAccess], &At { server, accesses: 1, accessing: None, runner_credits: state.runner.resources.credits.0, whose: None })
 }
 
 /// What both identities print about the Runner stealing an agenda in
@@ -270,7 +358,7 @@ pub(super) fn on_trash_while_accessing(state: &GameState, registry: &CardRegistr
 /// 2[credit]" (the Runner's cheaper side, if it can pay at all), and
 /// Poétrï's "you may install 1 non-agenda card from HQ".
 pub(super) fn on_steal(state: &GameState, registry: &CardRegistry, server: ServerId, credits: u32) -> Pays {
-    heard(state, registry, &[Trigger::OnAgendaStolen], &At { server, accesses: 1, accessing: None, runner_credits: credits })
+    heard(state, registry, &[Trigger::OnAgendaStolen], &At { server, accesses: 1, accessing: None, runner_credits: credits, whose: None })
 }
 
 /// What both identities print about the Runner taking tags at a moment in
@@ -280,7 +368,7 @@ pub(super) fn on_tags(state: &GameState, registry: &CardRegistry, server: Server
     if tags == 0 {
         return Pays::default();
     }
-    heard(state, registry, &[Trigger::OnTagsGiven], &At { server, accesses: 0, accessing: None, runner_credits: state.runner.resources.credits.0 })
+    heard(state, registry, &[Trigger::OnTagsGiven], &At { server, accesses: 0, accessing: None, runner_credits: state.runner.resources.credits.0, whose: None })
 }
 
 /// The cards a breach of `server` accesses: one from HQ or R&D and every
@@ -320,12 +408,17 @@ fn lockdowns(state: &GameState) -> impl Iterator<Item = (&CardId, Option<Install
 
 /// `heard` over the cards `sources` names.
 fn heard_from<'a>(state: &GameState, registry: &CardRegistry, sources: impl Iterator<Item = (&'a CardId, Option<InstallId>)>, triggers: &[Trigger], at: &At) -> Pays {
+    heard_where(state, registry, sources, triggers, at, &|_| true)
+}
+
+/// `heard_from`, of the entries `keep` admits.
+fn heard_where<'a>(state: &GameState, registry: &CardRegistry, sources: impl Iterator<Item = (&'a CardId, Option<InstallId>)>, triggers: &[Trigger], at: &At, keep: &dyn Fn(&TriggeredEffect) -> bool) -> Pays {
     let mut pays = Pays::default();
     for (id, handle) in sources {
         let Some(def) = registry.get(id) else { continue };
         let ctx = ResolutionContext::for_card(Some(id));
-        for trigger in def.triggers.iter().filter(|trigger| triggers.contains(&trigger.trigger) && trigger.subject != Some(Subject::This)) {
-            if !admits(state, trigger, at.server, id, handle) || (trigger.first_each_turn && spent(state, trigger)) {
+        for trigger in def.triggers.iter().filter(|trigger| triggers.contains(&trigger.trigger) && trigger.subject != Some(Subject::This) && keep(trigger)) {
+            if !admits(state, trigger, at, id, handle) || (trigger.first_each_turn && spent(state, trigger)) {
                 continue;
             }
             if let Some(requirement) = &trigger.requirement
@@ -341,15 +434,19 @@ fn heard_from<'a>(state: &GameState, registry: &CardRegistry, sources: impl Iter
     pays
 }
 
-/// Whether a trigger's `when` admits the moment's server: the servers it
-/// names, a server protected by ice and the server the listening copy
-/// chose, as the listener scan judges them (`listeners`). A condition on
-/// anything else is not one this reading can answer ahead of the moment,
-/// and is taken as not met.
-fn admits(state: &GameState, trigger: &TriggeredEffect, server: ServerId, card: &CardId, handle: Option<InstallId>) -> bool {
+/// Whether a trigger's `when` admits the moment: the servers it names, a
+/// server protected by ice and the server the listening copy chose, as
+/// the listener scan judges them (`listeners`), and "an agenda" of the
+/// card the moment accesses (Kill Switch's "whenever an agenda is
+/// accessed"). A condition on anything else is not one this reading can
+/// answer ahead of the moment, and is taken as not met.
+fn admits(state: &GameState, trigger: &TriggeredEffect, at: &At, card: &CardId, handle: Option<InstallId>) -> bool {
     use netrunner_core::rules::InstallSlot;
+    let server = at.server;
     match &trigger.when {
         None => true,
+        Some(EventFilter::Card(CardFilter::CardType(CardType::Agenda))) => at.accessing.is_some_and(|card| card.agenda),
+        Some(EventFilter::Whose(side)) => at.whose == Some(*side),
         Some(EventFilter::Server(servers)) => servers.contains(&server),
         Some(EventFilter::ProtectedByIce) => state.corp.installed.iter().any(|card| card.server == server && card.slot == InstallSlot::Ice),
         Some(EventFilter::ChosenServer) => netrunner_core::rules::lingering::chosen_server(state, card, handle) == Some(server),
@@ -413,6 +510,32 @@ fn paid(state: &GameState, registry: &CardRegistry, side: Side, ctx: &Resolution
         Effect::DealDamage(_, n) => Pays { damage: *n as u32, ..Pays::default() },
         Effect::GiveTags(Amount::Fixed(n)) => Pays { tags: *n, ..Pays::default() },
         Effect::Sequence(effects) => effects.iter().fold(Pays::default(), |sum, effect| sum.add(paid(state, registry, side, ctx, effect, at))),
+        // A trace (CR 10.8) read at the Corp's opening spend of nothing:
+        // the Runner beats it by spending what its link leaves short of
+        // the base (CR 10.8.4, a tie is the Runner's), or lets it succeed
+        // — the payer's cheaper side of the ones it can afford, as an
+        // "unless" is read below. The Corp spends first and openly (CR
+        // 10.8.2), so it could raise the trace past what the Runner
+        // holds; reading it as never raising is the cheaper direction,
+        // and a trace the Runner meets for nothing pays only what an
+        // unsuccessful one prints. A base this reading cannot count is
+        // read as nothing.
+        Effect::Trace { base: Amount::Fixed(base), on_success, on_failure } => {
+            let failed = on_failure.as_deref().map(|effect| paid(state, registry, side, ctx, effect, at)).unwrap_or_default();
+            let short = base.saturating_sub(netrunner_core::rules::continuous::trace_link(state, registry));
+            if short == 0 {
+                return failed;
+            }
+            let succeeded = paid(state, registry, side, ctx, on_success, at);
+            match price(state, Side::Runner, &Cost::Credits(short), at) {
+                Some(price) => {
+                    let beaten = price.add(failed);
+                    if beaten.worth(Side::Runner) >= succeeded.worth(Side::Runner) { beaten } else { succeeded }
+                }
+                None => succeeded,
+            }
+        }
+        Effect::Unpreventable(effect) => paid(state, registry, side, ctx, effect, at),
         Effect::EffectIf { condition, effect, .. } if met(state, registry, side, ctx, condition, at) => paid(state, registry, side, ctx, effect, at),
         Effect::EffectIf { otherwise: Some(otherwise), .. } => paid(state, registry, side, ctx, otherwise, at),
         Effect::PresentChoice { chooser, options, .. } => options
@@ -431,6 +554,12 @@ fn paid(state: &GameState, registry: &CardRegistry, side: Side, ctx: &Resolution
                 }
                 None => declined,
             }
+        }
+        // The Runner trashing cards from its own grip (Housekeeping's
+        // "they trash 1 card from the grip"): the fewest it must, of the
+        // cards it holds.
+        Effect::PromptChooseCards { side: Side::Runner, source: CardZoneRef::OwnGrip, min, destination: Some(CardZoneRef::OwnHeap), then: None, .. } => {
+            Pays { runner_cards: -((*min as usize).min(state.runner.grip.len()) as i32), ..Pays::default() }
         }
         // A selection of the Corp's, when its zone holds a card it would
         // offer: "you may install 1 card from HQ" is an install, "place 2
@@ -516,7 +645,7 @@ pub(super) fn counter_worth(state: &GameState, registry: &CardRegistry, def: &Ca
         return None;
     }
     let ctx = ResolutionContext::for_card(Some(&def.id));
-    let at = At { server: ServerId::Hq, accesses: 0, accessing: None, runner_credits: state.runner.resources.credits.0 };
+    let at = At { server: ServerId::Hq, accesses: 0, accessing: None, runner_credits: state.runner.resources.credits.0, whose: None };
     let mut uses: Vec<(&Cost, &Effect)> =
         def.abilities.iter().filter(|ability| ability.trigger == Trigger::Paid).filter_map(|ability| Some((ability.cost.as_ref()?, &ability.effect))).collect();
     // An offer is one of a trigger's effects in every card that makes one.
