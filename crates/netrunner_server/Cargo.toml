@@ -40,3 +40,6 @@ postgres = ["netrunner_store/postgres"]
 netrunner_store = { path = "../netrunner_store", features = ["sqlite"] }
 # `start_paused` for the grace-period tests: they wait the full period in zero wall time.
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

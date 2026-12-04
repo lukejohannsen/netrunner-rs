@@ -18,3 +18,6 @@ netrunner_session = { path = "../netrunner_session" }
 # tests) are reachable from this crate without adding a direct `ort`
 # dependency here.
 onnx = ["netrunner_bots/onnx", "netrunner_session/onnx"]
+
+[lints]
+workspace = true

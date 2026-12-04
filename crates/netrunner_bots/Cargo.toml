@@ -31,3 +31,6 @@ onnx = ["dep:ort", "dep:ndarray"]
 
 [dev-dependencies]
 serde_json = { workspace = true }
+
+[lints]
+workspace = true

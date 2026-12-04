@@ -33,7 +33,7 @@
 //! spectator each want exactly one, so [`seek`] gives the machine the
 //! lobby and the chair up front — asked for as the answers come, by the
 //! rule a reattach uses to put them back, so nothing depends on the handle
-//! being polled — and reports the `Joined` it ends in; [`watch`] does the
+//! being polled — and reports the `Joined` it ends in; [`watch()`] does the
 //! same for a match to watch. The screens play through `Connecting` until
 //! stages 4c and 4d give them the lobby browser.
 //!

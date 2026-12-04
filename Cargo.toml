@@ -38,6 +38,23 @@ serde_json = "1.0"
 tokio = { version = "1.0", features = ["full"] }
 thiserror = "1.0"
 
+# Inherited by every crate via `[lints] workspace = true`, so a plain
+# `cargo doc` builds clean on a developer's machine and not only in CI.
+# broken_intra_doc_links is the one rustdoc lint allowed, and the reason is
+# the domain rather than laziness: Netrunner's printed symbols are written
+# `[click]`, `[c]`, `[credit]`, `[mu]`, `[trash]`, `[subroutine]`,
+# `[interrupt]`, `[link]`, these comments quote card text verbatim as a
+# matter of house style, and rustdoc reads every one of those as an
+# intra-doc link — over three hundred of them. Escaping each as `\[click\]`
+# forever would tax the most distinctive habit in these comments to protect
+# rendered docs that are not published anywhere. It lived only in the
+# `docs` job's RUSTDOCFLAGS before, so `cargo doc` anywhere else drowned in
+# those warnings. Every other rustdoc lint stays a warning, and CI's
+# `-D warnings` makes it an error. Revisit if this project ever publishes
+# its API docs, where a dead link would start costing a reader something.
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "allow"
+
 # Dependencies are optimised even in the dev profile; the workspace's own
 # crates are not, so `debug_assertions` and the integer-overflow panics
 # that guard the engine's arithmetic stay on. This is the Bevy book's

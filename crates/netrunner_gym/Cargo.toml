@@ -34,3 +34,6 @@ pyo3 = { version = "0.29", features = ["auto-initialize"] }
 # `libpython` since it expects to be `dlopen`ed by an already-running
 # interpreter, which would otherwise break a normal `cargo test` binary.
 extension-module = ["pyo3/extension-module"]
+
+[lints]
+workspace = true

@@ -23,3 +23,6 @@ thiserror = { workspace = true }
 # intends — `std::fs` is standard library, not a framework, and only ever
 # compiled in when a consumer crate opts into this feature.
 fs-loader = []
+
+[lints]
+workspace = true
