@@ -31,7 +31,8 @@
 //!
 //! **A Corp current's triggers are read over its life too** (§85, stage
 //! 2): Manhunt's trace on the turn's first successful run, Kill Switch's
-//! on an agenda accessed, Death and Taxes' credit and Housekeeping's grip
+//! on an agenda accessed and on each the Corp has installed to score
+//! (§86), Death and Taxes' credit and Housekeeping's grip
 //! trash on the Runner's installs (`triggered`). This is the standing
 //! part, asked of a turn that has not begun; the run being priced at a
 //! leaf hears the same trigger as its own cost (`identities::run_
@@ -274,8 +275,8 @@ pub(super) fn value(state: &GameState, registry: &CardRegistry, side: Side, w: &
 ///
 /// Asked of a turn that has not begun, as the prices are, so Manhunt's
 /// "the first time each turn" reads the same before the Runner's first
-/// successful run and after it. Kill Switch's "or scored" is not read: a
-/// score is the Corp's own action, inside the line it plans.
+/// successful run and after it. Kill Switch's "or scored" is read for
+/// each agenda the Corp has installed (`corp_scores`).
 fn triggered(state: &GameState, registry: &CardRegistry, horizon: u32, side: Side, w: &Weights) -> f64 {
     if !state.corp.play_area.iter().any(|played| definition(registry, &played.card).is_some_and(|def| !def.triggers.is_empty())) {
         return 0.0;
@@ -310,7 +311,28 @@ fn triggered(state: &GameState, registry: &CardRegistry, horizon: u32, side: Sid
     // `toll` prices an install cost on. A "first time each turn" is heard
     // on no more turns than that.
     let installs = runner_installs(state, registry, life);
+    let score = super::identities::currents_on_a_corp_score(&new_turn, registry);
     worth(run) * life + worth(access) + worth(first_install) * installs.min(life) + worth(each_install) * installs
+        + worth(score) * corp_scores(state, registry, life)
+}
+
+/// The scores the Corp is expected to make while a current lasts: an
+/// agenda installed is one it is advancing toward a score, and no more
+/// than one a turn. An agenda still in HQ or R&D is not read — when it
+/// would be installed and advanced is past what this reading can say —
+/// and neither is the steal that would take an installed one, which
+/// would end the current anyway.
+///
+/// **Why.** Kill Switch's "or scored" was heard by nothing (§85): a score
+/// is the Corp's own action, inside the line it plans, so the line's own
+/// score is answered there (`planner::Search::runners_bid_to_beat`) —
+/// but a current is played on the turn before a score as often as on
+/// it, and an agenda scored in the line leaves the installed count as it
+/// enters the score area, so the two readings never count one score
+/// twice.
+fn corp_scores(state: &GameState, registry: &CardRegistry, life: f64) -> f64 {
+    let agendas = state.corp.installed.iter().filter(|card| registry.get(&card.card).is_some_and(|def| def.card_type == CardType::Agenda)).count();
+    (agendas as f64).min(life)
 }
 
 /// The installs the Runner is expected to make over `life` turns: the
@@ -536,6 +558,27 @@ mod tests {
         assert_eq!(currents_on_a_runner_turn(&state, &pool).1, Pays { damage: 1, core_damage: 1, ..Pays::default() });
         let w = guide();
         assert!((value(&state, &pool, Side::Corp, &w, 9) - w.core_damage_weight).abs() < 1e-9);
+    }
+
+    /// Kill Switch's "or scored": a trace for each agenda the Corp has
+    /// installed, no more than one a turn of the current's life, and
+    /// none for an installed card that is not an agenda.
+    #[test]
+    fn kill_switch_is_a_trace_on_each_score_to_come() {
+        let pool = pool();
+        let w = guide();
+        let mut state = GameState::new(0);
+        corp_current(&mut state, "kill_switch");
+        state.runner.resources.credits = netrunner_core::rules::Credits(2);
+        let access = value(&state, &pool, Side::Corp, &w, 9);
+        let agenda = |handle: u32| InstalledCard { card: id("priority_requisition"), install_id: InstallId(handle), server: ServerId::Remote(1), slot: InstallSlot::Root, ..Default::default() };
+        state.corp.installed = vec![agenda(30)];
+        assert!((value(&state, &pool, Side::Corp, &w, 9) - access - w.core_damage_weight).abs() < 1e-9, "one installed agenda, one score's trace");
+        state.corp.installed = (30..36).map(agenda).collect();
+        let most = value(&state, &pool, Side::Corp, &w, 9) - access;
+        assert!((most - f64::from(CURRENT_LIFE) * w.core_damage_weight).abs() < 1e-9, "a score a turn at most: {most}");
+        state.corp.installed = vec![InstalledCard { card: id("hedge_fund"), ..agenda(30) }];
+        assert!((value(&state, &pool, Side::Corp, &w, 9) - access).abs() < 1e-9, "a card that is not an agenda is not a score");
     }
 
     /// A lockdown's run reading leaves a current to this module, so
