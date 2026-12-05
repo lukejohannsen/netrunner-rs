@@ -629,8 +629,10 @@ pub(crate) fn allotted_clicks(state: &GameState, registry: &CardRegistry, side: 
 
 /// What `side`'s active cards add to damage of `kind` that `side` would do
 /// (`ContinuousKind::DamageDone`, The Cleaners), asked once by
-/// `prevention::would` as the damage becomes imminent.
-pub(crate) fn damage_done(state: &GameState, registry: &CardRegistry, side: Side, kind: crate::dsl::DamageType) -> i32 {
+/// `prevention::would` as the damage becomes imminent. Public for the
+/// bots, which read a current that adds to it (Defective Brainchips) as
+/// the damage it will do.
+pub fn damage_done(state: &GameState, registry: &CardRegistry, side: Side, kind: crate::dsl::DamageType) -> i32 {
     use crate::dsl::DamageType;
     // `sum` takes a plain `fn`, so the kind is matched by one per kind.
     let pick: fn(&ContinuousKind) -> Option<&Number> = match kind {

@@ -1480,6 +1480,11 @@ By mechanism, random's uses on seed 2 / seed 3, the planner 0 / 0:
   seed that deal their decks; Kill Switch is read and played once.
   **Since Phase 5 §86 (5 December 2026)** Kill Switch too: 20 / 10 on the
   33 games a seed that deal its deck, its "or scored" read.
+  **Since Phase 5 §87 (5 December 2026)**, on the 532 games a seed that
+  deal the 16 decks holding the rest: Defective Brainchips (29 / 29),
+  Another Day, Another Paycheck (17 / 11), Rolling Brownout (8 / 11),
+  Employee Strike (2 / 3), and on seed 3 only
+  Itinerant Protesters (2), Traffic Jam (2) and Corporate Scandal (1).
 - **Run events (28).** *Run (17)*: Eye for an Eye (37 / 40), Leave No
   Trace (30 / 24), Reboot (25 / 26), Rip Deal (18 / 18), Burner (16 / 17),
   Recon (19 / 13), Credit Crash (12 / 15), Exploratory Romp (8 / 17),

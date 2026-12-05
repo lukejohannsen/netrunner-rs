@@ -563,6 +563,38 @@ pub(super) fn break_cost(state: &GameState, card: &InstalledRunnerCard, ice: &Ru
     Some(Spend { credits, stock })
 }
 
+/// The credits `card` spends pumping its strength up to `ice`'s with its
+/// cheapest boost, `break_cost`'s pump read alone, and whether that boost
+/// already lasts the run (Gordian Blade's "+1 strength for the remainder of
+/// this run"): `Some((0, false))` when it needs none, `None` when it needs
+/// one and prints no boost this reading prices. Stock is not drawn on: a
+/// pump paid in counters reads as free, as `break_cost` reads it. What a
+/// boost made to last the run saves on the next piece is the pump of one
+/// that does not (System Seizure, `currents::boosts_kept`).
+pub(super) fn pump_cost(state: &GameState, card: &InstalledRunnerCard, ice: &RunIce, registry: &CardRegistry) -> Option<(u32, bool)> {
+    use netrunner_core::dsl::EffectDuration;
+    let def = registry.get(&card.card)?;
+    let shortfall = (continuous::ice_strength(state, registry, ice) - continuous::breaker_strength(state, registry, card)).max(0) as u32;
+    if shortfall == 0 {
+        return Some((0, false));
+    }
+    let mut cheapest: Option<(u32, bool)> = None;
+    for ability in def.abilities.iter().filter(|a| a.trigger == Trigger::Paid) {
+        let Some(price) = price_of(ability.cost.as_ref(), card, pending_on(ice), state, registry) else { continue };
+        ability.effect.for_each_effect(&mut |effect| {
+            let (activations, lasts) = match effect {
+                Effect::BoostStrength { amount, duration } => (shortfall.div_ceil((*amount).max(1)), *duration != EffectDuration::Encounter),
+                Effect::BoostStrengthAmount { duration, .. } => (shortfall, *duration != EffectDuration::Encounter),
+                _ => return,
+            };
+            let pump = (price.credits * activations, lasts);
+            // The cheaper pump, and of two at one price the one that lasts.
+            cheapest = Some(cheapest.map_or(pump, |c| if (pump.0, !pump.1) < (c.0, !c.1) { pump } else { c }));
+        });
+    }
+    cheapest
+}
+
 /// The cheapest way `card` has around `ice` rather than through it — a
 /// bypass, which is a break of every subroutine at once (Phase 5 §65):
 /// Femme Fatale's "whenever you encounter the chosen ice, you may pay
