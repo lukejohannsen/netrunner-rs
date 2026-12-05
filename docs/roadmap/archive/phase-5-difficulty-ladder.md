@@ -4159,3 +4159,15 @@ Leech's count is mostly counters spent in encounters, which `used` counts with i
 
 **Verified.** Nine tests in `eval::currents`, one per reading, the System Seizure one with the lasting pump of review. `cargo test` and clippy over `netrunner_bots` and `netrunner_core`; the workspace on CI; both 256-seed sweeps on CI's `deep-sweep.yml` (run 47549271680, on the code of this entry).
 
+## 88. A card out of HQ is a click to either chair: Hacktivist Meeting — DONE (`claude/project-thread-bxo5hd`, 5 December 2026)
+
+**The finding.** §87 read Hacktivist Meeting's "as an additional cost to rez non-ice cards, the Corp must randomly trash a card from HQ" as a card for each non-ice install the Corp has yet to rez, held or on the table, and the planner still never played it (0 / 0 on its deck, Sweep deck `zyzomys`). The Corp's own chair read the card at a click (`click_weight`, 0.4 at the guide's rate) and the Runner's at the Corp's credits (`opponent_credit_weight`, 0.2), so on the Runner's chair a card taken was worth half of what the Corp lost, and the toll of a board with three such installs to rez (0.6) read below the current's own price, a credit and a click.
+
+**Changed.** `currents::value` reads `Toll::corp_cards` at a click on the Runner's chair as on the Corp's: a click is what draws a card back. The rest of the toll is unchanged.
+
+**Measured.** Pinned release binaries of §87 (`main` at #826) and this branch, planner on both chairs, `diag precepts --sweep-decks --deck-styles --games 2508 --only-decks zyzomys`, 38 games a seed. Hacktivist Meeting 0 → 2 on seed 2 and 0 → 4 on seed 3. Corp wins 21 → 22 (3 games to the Corp, 2 to the Runner, z +0.45) and 25 → 26 (2 and 1, z +0.58), not shown either way.
+
+**Not done, and why** (the currents, stage 4, open): of the other ten still never or rarely played, seven are read and too small: five pay only on boards the Sweep decks rarely deal, and two are below their price on any board (System Outage was listed in §87 as having no reading; it has one, and it is small): a Corp with scored copies of an agenda (Traffic Jam), a Corp with bad publicity (Itinerant Protesters), a Runner identity that prints something about a run (Cerebral Static), a scored agenda with standing text (Media Blitz), a breaker that pumps twice on one server (System Seizure), and two whose reading is below their price (Corporate Scandal's credit a run for 3[credit], System Outage's credit for the Corp's second draw a turn). Three need a reading no bot has: the Corp's rez of an upgrade during a run (Interdiction), and a trace or a psi game inside an encounter (Surveillance Sweep, Government Investigations).
+
+**Verified.** `a_card_out_of_hq_is_a_click_to_either_chair` in `eval::currents`; `cargo test` and clippy over `netrunner_bots`; the workspace on CI.
+

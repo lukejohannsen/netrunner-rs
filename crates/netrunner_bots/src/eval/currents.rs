@@ -372,8 +372,8 @@ fn as_installed(state: &GameState, card: &CardId) -> GameState {
 /// other chair at the rate `side` reads that chair's credits, a click of
 /// either chair's at a click, less what they take from `side` — its own
 /// credits at the rate of a credit it is yet to have
-/// (`future_credit_weight`), a card of the Corp's own at a click, and of
-/// the Corp's to the Runner at the Corp's credits (`Pays::to_runner`).
+/// (`future_credit_weight`), and a card of the Corp's at a click on either
+/// chair.
 /// Zero at the default weights, as every reading over the horizon is.
 pub(super) fn value(state: &GameState, registry: &CardRegistry, side: Side, w: &Weights, horizon: u32) -> f64 {
     if w.future_credit_weight == 0.0 || (state.corp.play_area.is_empty() && state.runner.in_play.is_empty()) {
@@ -390,7 +390,12 @@ pub(super) fn value(state: &GameState, registry: &CardRegistry, side: Side, w: &
                 + toll.runner_core_damage * w.core_damage_weight
         }
         Side::Runner => {
-            (toll.corp_credits + toll.corp_cards) * w.opponent_credit_weight + toll.corp_clicks * w.click_weight
+            // A card out of HQ at a click, as the Corp's own chair reads
+            // it: a click is what draws one back. At the Corp's credits'
+            // rate (`opponent_credit_weight`, half a click) Hacktivist
+            // Meeting's random trash on each rez read below its own price
+            // on every board (§88).
+            toll.corp_credits * w.opponent_credit_weight + (toll.corp_clicks + toll.corp_cards) * w.click_weight
                 + toll.corp_hand_size * w.core_damage_weight
                 - toll.runner_core_damage * w.core_damage_weight
                 - (toll.runner_credits - toll.runner_held_installs) * w.future_credit_weight
@@ -743,6 +748,21 @@ mod tests {
             install(4, "hostile_takeover", InstallSlot::Root, false),
         ];
         assert_eq!(toll(&state, &pool, 9), Some(Toll { corp_cards: 1.0, ..Toll::default() }));
+    }
+
+    /// Hacktivist Meeting's card out of HQ is a click to both chairs: at
+    /// the Corp's credits' rate on the Runner's it read below its own price
+    /// on every board, and the planner never played it (§88).
+    #[test]
+    fn a_card_out_of_hq_is_a_click_to_either_chair() {
+        let pool = pool();
+        let w = Weights::default().at_the_guides_rate();
+        let mut state = GameState::new(0);
+        runner_current(&mut state, "hacktivist_meeting");
+        state.corp.installed = vec![InstalledCard { card: id("pad_campaign"), install_id: InstallId(1), server: ServerId::Remote(0), slot: InstallSlot::Root, ..Default::default() }];
+        let horizon = 9;
+        assert!((value(&state, &pool, Side::Runner, &w, horizon) - w.click_weight).abs() < 1e-9);
+        assert!((value(&state, &pool, Side::Corp, &w, horizon) + w.click_weight).abs() < 1e-9);
     }
 
     /// Traffic Jam: "the advancement requirement of each agenda is
