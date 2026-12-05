@@ -273,6 +273,17 @@ pub(super) fn currents_on_a_runner_install(state: &GameState, registry: &CardReg
     (first, each)
 }
 
+/// What the Corp's currents in play print about one agenda the Corp
+/// scores: Kill Switch's "whenever an agenda is accessed or scored,
+/// Trace[3]", heard by the score half (`Trigger::OnAgendaScored`). How
+/// many scores the current lasts for is the caller's to read
+/// (`currents::triggered`).
+pub(super) fn currents_on_a_corp_score(state: &GameState, registry: &CardRegistry) -> Pays {
+    let at = At { server: ServerId::Hq, accesses: 0, accessing: None, runner_credits: state.runner.resources.credits.0, whose: Some(Side::Corp) };
+    let currents = lockdowns(state).filter(|(id, _)| is_current(registry, id));
+    heard_from(state, registry, currents, &[Trigger::OnAgendaScored], &at)
+}
+
 fn is_current(registry: &CardRegistry, id: &CardId) -> bool {
     registry.get(id).is_some_and(|def| def.subtypes.contains(&netrunner_core::dsl::CardSubtype::Current))
 }

@@ -127,6 +127,10 @@
 //! ended on the parked choice with the event's cost paid and neither
 //! option given, so the planner never played the card (Phase 5 §57: 0
 //! against random seats' 11 on a pass of the pool, seed 2; 21 since).
+//! **So is the Runner's bid in a trace the Corp's line starts**
+//! (`runners_bid_to_beat`, §86): Kill Switch's "whenever an agenda is
+//! accessed or scored, Trace[3]" parks one on the score the Corp plans,
+//! and the Runner answers with nothing or with the least that beats it.
 //!
 //! **The first action is chosen from the view's list, the rest from the
 //! sample's.** A sample is consistent with everything the view shows, not
@@ -712,8 +716,9 @@ impl Search<'_> {
         best
     }
 
-    /// The opponent's answer to the paid choice, or the choice between a
-    /// card's options (`PendingDecision::ChooseEffect`), parked on `state`
+    /// The opponent's answer to the paid choice, the choice between a
+    /// card's options (`PendingDecision::ChooseEffect`), or the Runner's
+    /// bid in a trace (`runners_bid_to_beat`), parked on `state`
     /// that leaves the seat worst off — each answer applied and settled,
     /// the settled states scored where they stand — with the state it
     /// settles to and where that stands, so the line goes on from it;
@@ -727,7 +732,8 @@ impl Search<'_> {
         }
         let paid = state.pending_paid_choice.as_ref().is_some_and(|choice| choice.side == opponent);
         let chosen = matches!(&state.pending_decision, Some(PendingDecision::ChooseEffect { chooser, .. }) if *chooser == opponent);
-        if !paid && !chosen {
+        let beats = self.runners_bid_to_beat(state);
+        if !paid && !chosen && beats.is_none() {
             return None;
         }
         let answers: Vec<PlayerAction> = netrunner_core::rules::legal_actions_for(state, self.registry, opponent)
@@ -735,6 +741,7 @@ impl Search<'_> {
             .filter(|action| match action {
                 PlayerAction::AcceptPendingPaidChoice { .. } | PlayerAction::DeclinePendingPaidChoice => paid,
                 PlayerAction::ResolvePendingChoice { .. } => chosen,
+                PlayerAction::SubmitRunnerTraceBid { amount } => beats.is_some_and(|beats| *amount == 0 || *amount == beats),
                 _ => false,
             })
             .collect();
@@ -757,6 +764,35 @@ impl Search<'_> {
         }
         self.answering -= 1;
         worst.map(|(_, settled, standing)| (settled, standing))
+    }
+
+    /// The Runner's bid that beats the trace parked on `state` for the
+    /// least — what its link (`continuous::trace_link`) leaves short of
+    /// the Corp's strength, a tie being the Runner's (CR 10.8.4) — when
+    /// the seat is the Corp and the trace waits on the Runner's bid;
+    /// `None` otherwise.
+    ///
+    /// **Why.** Kill Switch's "whenever an agenda is accessed or scored,
+    /// Trace[3]" parks a trace in the Corp's own line when it scores, and
+    /// the Runner's bid is a decision only the Runner can make, so the
+    /// line ended at the score with the trace unresolved: what the current
+    /// does on the score the Corp plans was worth nothing, and the planner
+    /// played it once in two seeds (§85). The bid is answered as a paid
+    /// choice is, the Runner's way that is worst for the Corp, between
+    /// the two bids that are not wasted: nothing, which lets the trace
+    /// succeed, and the least that beats it. A bid between the two loses
+    /// and pays, and one above the least that wins pays for nothing, so
+    /// trying them would only spend the budget. Rejected: reading a
+    /// parked trace in the evaluator, which would price every trace a
+    /// one-ply choice leaves parked, an ICE's in a run included — a
+    /// change to how both chairs play every trace, not this card's.
+    fn runners_bid_to_beat(&self, state: &GameState) -> Option<u32> {
+        if self.side != Side::Corp {
+            return None;
+        }
+        let trace = state.active_trace.as_ref()?;
+        let strength = trace.base_strength.saturating_add(trace.corp_bid?);
+        Some(strength.saturating_sub(netrunner_core::rules::continuous::trace_link(state, self.registry)))
     }
 
     fn score(&mut self, state: &GameState) -> f64 {
@@ -1849,6 +1885,61 @@ mod tests {
             against_a_full_grip * 10 < FULL_GRIP_SEEDS,
             "no threat against a full grip, and a tag alone is under the price but for a lucky sample: {against_a_full_grip} of {FULL_GRIP_SEEDS}"
         );
+    }
+
+    /// Kill Switch: "whenever an agenda is accessed or scored, Trace[3].
+    /// If successful, do 1 core damage." A Corp holding it with an agenda
+    /// ready to score and a Runner who cannot meet the trace plays it
+    /// before the score: the score's trace is the Runner's to answer, and
+    /// the line answers it the Runner's best way (`runners_bid_to_beat`).
+    /// Before, the line ended at the parked trace and the current was
+    /// worth nothing on the score it was played for: 0 of the 20 seeds
+    /// planned it, and 16 do.
+    #[test]
+    fn a_corp_about_to_score_plays_kill_switch_for_the_scores_trace() {
+        let mut registry = CardRegistry::new();
+        netrunner_core::cards::register_playable_cards(&mut registry);
+        let mut agenda = blank_card("agenda", CardType::Agenda);
+        agenda.advancement_requirement = Some(2);
+        agenda.agenda_points = Some(2);
+        registry.insert(agenda);
+        registry.insert(blank_card("wall", CardType::Ice(IceType::Barrier)));
+        registry.insert(blank_card("filler", CardType::Operation));
+        let kill_switch = CardId("kill_switch".to_string());
+        let mut state = GameState::new(0);
+        state.phase = GamePhase::Action(Side::Corp);
+        state.turn = 5;
+        state.next_install_id = 20;
+        state.runner = empty_runner();
+        state.runner.grip = vec![CardId("sure_gamble".to_string()); 5];
+        state.runner.stack = vec![CardId("sure_gamble".to_string()); 10];
+        let scorable = InstalledCard {
+            card: CardId("agenda".to_string()),
+            install_id: InstallId(15),
+            server: ServerId::Remote(1),
+            slot: InstallSlot::Root,
+            advancement_tokens: 2,
+            ..Default::default()
+        };
+        state.corp = CorpState {
+            resources: PlayerResources { credits: Credits(5), clicks: Clicks(3), agenda_points: AgendaPoints(0) },
+            hq: vec![kill_switch.clone(), CardId("filler".to_string())],
+            r_and_d: vec![CardId("filler".to_string()); 10],
+            installed: vec![ice(10, ServerId::Hq), ice(11, ServerId::RnD), ice(12, ServerId::Remote(1)), scorable],
+            ..Default::default()
+        };
+        let plays_it_before_the_score = |state: &GameState, seed: u64| {
+            let view = build_client_view(state, &registry, Side::Corp);
+            let mut agent = PlanningAgent::new(Side::Corp, seed);
+            agent.select_action(&view, &registry);
+            let steps: Vec<&PlayerAction> = agent.plan.as_ref().map(|plan| plan.steps.iter().map(|step| &step.action).collect()).unwrap_or_default();
+            let played = steps.iter().position(|action| matches!(action, PlayerAction::PlayOperation { card_id } if *card_id == kill_switch));
+            let scored = steps.iter().position(|action| matches!(action, PlayerAction::ScoreAgenda { .. }));
+            matches!((played, scored), (Some(p), Some(s)) if p < s)
+        };
+        const SEEDS: u64 = 20;
+        let broke = (1..=SEEDS).filter(|&seed| plays_it_before_the_score(&state, seed)).count();
+        assert!(broke * 4 >= SEEDS as usize * 3, "a core damage on the score is worth a click and 1[credit]: {broke} of {SEEDS}");
     }
 
     #[test]
