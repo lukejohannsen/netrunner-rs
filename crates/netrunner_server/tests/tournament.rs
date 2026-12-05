@@ -1069,3 +1069,195 @@ async fn a_tournament_s_prizes_go_to_its_final_standings() {
     assert_eq!(admin(&mut op, AdminRequest::SetPrizes { tournament: made.id.clone(), prizes: Vec::new() }).await, Err("the tournament is over".into()));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Tournament `id` once `holds` of it, read over sockets of its own until
+/// it does: a request on another socket has landed when its effect shows.
+async fn until(url: &str, id: &str, what: &str, holds: impl Fn(&TournamentInfo) -> bool) -> TournamentInfo {
+    for _ in 0..200 {
+        let info = read(url, id).await;
+        if holds(&info) {
+            return info;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("never: {what}");
+}
+
+/// The `Sit` this key would send at cut game `game`.
+fn cut_sit(info: &TournamentInfo, game: usize, key: &PublicKey) -> ClientMessage {
+    let seed = info.seeds.iter().find(|seed| seed.round == info.rounds.len() && seed.table == game).expect("a cut game has its seed");
+    ClientMessage::Sit { tournament: info.id.clone(), seed_commitment: seed.commitment.clone(), nonce: format!("cut{}", key.fingerprint().chars().filter(char::is_ascii_alphanumeric).collect::<String>()) }
+}
+
+/// The cut (Phase 4 §7 stage 6d): the organizer ends the Swiss and the
+/// top four play a double elimination bracket, seeded as they stood. A
+/// game is sat at only once the higher seed has picked a side, which
+/// nobody else but the organizer may pick; each player reads the
+/// opponent's lists first, checked against the commitment published at
+/// registration, and the reading is recorded and refused once the game
+/// is under way; the game is dealt on the picked sides and its end
+/// advances the winner; a tie the organizer records is the higher
+/// seed's; a drop forfeits; no round and no draw happens in the cut;
+/// the end waits for the last game, and the places are the cut's.
+#[tokio::test]
+async fn the_cut_is_seeded_picked_read_played_and_placed() {
+    use netrunner_server::protocol::swiss::cut::{Elimination, Stage, Status};
+    let dir = scratch("cut");
+    let (url, server_key) = start(Some(dir.clone())).await;
+    let people = [player(1), player(2), player(3), player(4)];
+    let keys: Vec<PublicKey> = people.iter().map(Identity::public_key).collect();
+    let mut sockets = Vec::new();
+    for (identity, name) in people.iter().zip(["ann", "bo", "cy", "dee"]) {
+        sockets.push(attach(&url, Some(identity), name).await);
+    }
+    let id = create(&mut sockets[0], "Cut").await.id;
+    let (corp, runner) = (deck("brick_stack"), deck("dashing_mad"));
+    for (index, identity) in people.iter().enumerate() {
+        let salt = format!("s{index}");
+        send(&mut sockets[index], ClientMessage::Register { tournament: id.clone(), corp: corp.clone(), runner: runner.clone(), salt: salt.clone(), statement: statement(identity, server_key, &id, &salt, &corp, &runner) }).await;
+    }
+    until(&url, &id, "four entered", |info| info.entrants.len() == 4).await;
+    let index_of = |key: &PublicKey| keys.iter().position(|k| k == key).unwrap();
+
+    // No cut before the Swiss, and none over an open table.
+    send(&mut sockets[0], ClientMessage::BeginCut { tournament: id.clone(), size: 4, elimination: Elimination::Double }).await;
+    { let reason = refusal(&mut sockets[0]).await; assert!(reason.contains("play the Swiss first"), "{reason}"); }
+    send(&mut sockets[0], ClientMessage::BeginRound { tournament: id.clone() }).await;
+    until(&url, &id, "round 1", |info| info.state == TournamentState::Playing { round: 1 }).await;
+    send(&mut sockets[0], ClientMessage::BeginCut { tournament: id.clone(), size: 4, elimination: Elimination::Double }).await;
+    { let reason = refusal(&mut sockets[0]).await; assert!(reason.contains("no result yet"), "{reason}"); }
+    send(&mut sockets[0], ClientMessage::ReadLists { tournament: id.clone() }).await;
+    { let reason = refusal(&mut sockets[0]).await; assert!(reason.contains("private outside the cut"), "{reason}"); }
+    for table in 0..2 {
+        send(&mut sockets[0], ClientMessage::RecordResult { tournament: id.clone(), table, outcome: Outcome::CorpWon }).await;
+    }
+    let swiss = until(&url, &id, "round 1 recorded", |info| info.rounds[0].complete()).await;
+    let standings: Vec<PublicKey> = swiss.standings().into_iter().map(|row| row.key).collect();
+
+    // Only the organizer, only a size the policies allow, only as many
+    // as remain.
+    let other = (0..4).find(|&index| keys[index] != swiss.organizer).unwrap();
+    send(&mut sockets[other], ClientMessage::BeginCut { tournament: id.clone(), size: 4, elimination: Elimination::Double }).await;
+    { let reason = refusal(&mut sockets[other]).await; assert!(reason.contains("only the organizer"), "{reason}"); }
+    for (size, elimination, why) in [(5, Elimination::Double, "top 3, 4, 8 or 16"), (8, Elimination::Double, "4 remain"), (8, Elimination::Single, "top 3 or 4")] {
+        send(&mut sockets[0], ClientMessage::BeginCut { tournament: id.clone(), size, elimination }).await;
+        let reason = refusal(&mut sockets[0]).await;
+        assert!(reason.contains(why), "{reason}");
+    }
+    send(&mut sockets[0], ClientMessage::BeginCut { tournament: id.clone(), size: 4, elimination: Elimination::Double }).await;
+    let begun = until(&url, &id, "the cut", |info| info.state == TournamentState::Cut).await;
+    let cut = begun.cut.clone().expect("a cut");
+    assert_eq!(cut.seeds, standings, "seeded as the Swiss left them");
+    assert_eq!((cut.games.len(), begun.clock), (7, None));
+    assert_eq!(begun.seeds.iter().filter(|seed| seed.round == 1).count(), 7, "every game's seed is committed to as the bracket is published");
+    let bracket = begun.bracket();
+    assert_eq!((bracket[0].higher.player(), bracket[0].lower.player()), (Some(&standings[0]), Some(&standings[3])));
+    assert!(bracket[..2].iter().all(|game| game.status == Status::Pick));
+    let (first, fourth) = (index_of(&standings[0]), index_of(&standings[3]));
+
+    // The Swiss is over: no round, no draw, and no seat before the pick.
+    send(&mut sockets[0], ClientMessage::BeginRound { tournament: id.clone() }).await;
+    { let reason = refusal(&mut sockets[0]).await; assert!(reason.contains("the Swiss is over"), "{reason}"); }
+    send(&mut sockets[first], ClientMessage::OfferDraw { tournament: id.clone() }).await;
+    { let reason = refusal(&mut sockets[first]).await; assert!(reason.contains("higher seed's"), "{reason}"); }
+    send(&mut sockets[first], cut_sit(&begun, 0, &keys[first])).await;
+    { let reason = seek_refused(&mut sockets[first]).await; assert!(reason.contains("pick your side first"), "{reason}"); }
+    send(&mut sockets[fourth], cut_sit(&begun, 0, &keys[fourth])).await;
+    { let reason = seek_refused(&mut sockets[fourth]).await; assert!(reason.contains("has not picked"), "{reason}"); }
+
+    // The lists are read before the game, and hold to the commitment.
+    send(&mut sockets[first], ClientMessage::ReadLists { tournament: id.clone() }).await;
+    let (of, lists_corp, lists_runner, salt) = loop {
+        if let ServerMessage::Lists { game: 0, of, corp, runner, salt, .. } = next(&mut sockets[first]).await {
+            break (of, corp, runner, salt);
+        }
+    };
+    assert_eq!(of, standings[3]);
+    let entrant = begun.entrants.iter().find(|entrant| entrant.key == of).unwrap();
+    assert_eq!((deck_hash(&salt, &lists_corp.to_deck()), deck_hash(&salt, &lists_runner.to_deck())), (entrant.corp_hash.clone(), entrant.runner_hash.clone()));
+    let read_once = until(&url, &id, "the reading recorded", |info| !info.lists_read.is_empty()).await;
+    assert_eq!(read_once.lists_read, vec![netrunner_server::protocol::ListRead { game: 0, by: standings[0] }]);
+
+    // The pick is the higher seed's — or the organizer's, so the one
+    // refused here is someone who is neither.
+    let neither = (1..4).map(|seed| index_of(&standings[seed])).find(|&index| index != 0).unwrap();
+    send(&mut sockets[neither], ClientMessage::PickSide { tournament: id.clone(), game: 0, role: Role::Corp }).await;
+    { let reason = refusal(&mut sockets[neither]).await; assert!(reason.contains("higher seed's to pick"), "{reason}"); }
+    send(&mut sockets[first], ClientMessage::PickSide { tournament: id.clone(), game: 0, role: Role::Runner }).await;
+    let picked = until(&url, &id, "the pick", |info| info.bracket()[0].status == Status::Ready).await;
+    assert_eq!(picked.bracket()[0].role_of(&standings[0]), Some(Role::Runner));
+    send(&mut sockets[first], ClientMessage::PickSide { tournament: id.clone(), game: 0, role: Role::Corp }).await;
+    { let reason = refusal(&mut sockets[first]).await; assert!(reason.contains("no side to pick"), "{reason}"); }
+
+    // Both sit and are dealt the picked sides; the lists are taken back.
+    send(&mut sockets[fourth], cut_sit(&picked, 0, &keys[fourth])).await;
+    send(&mut sockets[first], cut_sit(&picked, 0, &keys[first])).await;
+    assert_eq!(next_joined(&mut sockets[first]).await, (Side::Runner, "dashing_mad".to_string()));
+    assert_eq!(next_joined(&mut sockets[fourth]).await, (Side::Corp, "brick_stack".to_string()));
+    send(&mut sockets[fourth], ClientMessage::ReadLists { tournament: id.clone() }).await;
+    { let reason = refusal(&mut sockets[fourth]).await; assert!(reason.contains("under way"), "{reason}"); }
+    send(&mut sockets[0], ClientMessage::RecordResult { tournament: id.clone(), table: 0, outcome: Outcome::Tie }).await;
+    { let reason = refusal(&mut sockets[0]).await; assert!(reason.contains("being played"), "{reason}"); }
+    send(&mut sockets[fourth], ClientMessage::Surrender).await;
+    let after = until(&url, &id, "game 1's result", |info| info.bracket()[0].status == Status::Played).await;
+    assert_eq!(after.bracket()[0].winner.player(), Some(&standings[0]));
+    assert!(after.seeds.iter().find(|seed| seed.round == 1 && seed.table == 0).is_some_and(|seed| seed.reveal.is_some() && seed.check().is_ok()), "the shuffle's secret is revealed with the result");
+
+    // The organizer picks for a higher seed who is not there, and a tie
+    // recorded in an elimination game is the higher seed's.
+    send(&mut sockets[0], ClientMessage::RecordResult { tournament: id.clone(), table: 1, outcome: Outcome::Tie }).await;
+    { let reason = refusal(&mut sockets[0]).await; assert!(reason.contains("pick one for them first"), "{reason}"); }
+    send(&mut sockets[0], ClientMessage::RecordResult { tournament: id.clone(), table: 3, outcome: Outcome::Tie }).await;
+    { let reason = refusal(&mut sockets[0]).await; assert!(reason.contains("not both known"), "{reason}"); }
+    send(&mut sockets[0], ClientMessage::PickSide { tournament: id.clone(), game: 1, role: Role::Corp }).await;
+    send(&mut sockets[0], ClientMessage::RecordResult { tournament: id.clone(), table: 1, outcome: Outcome::Tie }).await;
+    let tied = until(&url, &id, "game 2's tie", |info| info.bracket()[1].status == Status::Played).await;
+    assert_eq!(tied.bracket()[1].winner.player(), Some(&standings[1]));
+    send(&mut sockets[0], ClientMessage::FinishTournament { tournament: id.clone() }).await;
+    { let reason = refusal(&mut sockets[0]).await; assert!(reason.contains("still to be played"), "{reason}"); }
+
+    // The third seed drops from the lower bracket: the fourth advances
+    // without a game. Someone the cut never held has nothing to drop.
+    let third = index_of(&standings[2]);
+    send(&mut sockets[third], ClientMessage::Unregister { tournament: id.clone() }).await;
+    let dropped = until(&url, &id, "the drop", |info| info.dropped.contains(&standings[2])).await;
+    let bracket = dropped.bracket();
+    assert_eq!((bracket[2].stage, bracket[2].status, bracket[2].winner.player()), (Stage::Lower { round: 1 }, Status::Skipped, Some(&standings[3])));
+    send(&mut sockets[third], ClientMessage::Unregister { tournament: id.clone() }).await;
+    { let reason = refusal(&mut sockets[third]).await; assert!(reason.contains("dropped already"), "{reason}"); }
+
+    // The rest is recorded: the first seed takes the upper final, the
+    // fourth comes back through the lower bracket and wins the final, so
+    // the first has lost once and a second final is played, sides
+    // switched.
+    let record = |info: &TournamentInfo, game: usize, winner: &PublicKey| {
+        let slot = &info.bracket()[game];
+        assert_eq!(slot.status, Status::Ready, "game {game} needs no pick");
+        ClientMessage::RecordResult { tournament: info.id.clone(), table: game, outcome: if slot.role_of(winner) == Some(Role::Corp) { Outcome::CorpWon } else { Outcome::RunnerWon } }
+    };
+    let mut info = dropped;
+    for (game, winner) in [(3, standings[0]), (4, standings[3]), (5, standings[3])] {
+        // Two players who lean the same way: the pick is the higher
+        // seed's again, here the organizer's for them.
+        if info.bracket()[game].status == Status::Pick {
+            send(&mut sockets[0], ClientMessage::PickSide { tournament: id.clone(), game, role: Role::Corp }).await;
+            info = until(&url, &id, "a later pick", |info| info.bracket()[game].status == Status::Ready).await;
+        }
+        send(&mut sockets[0], record(&info, game, &winner)).await;
+        info = until(&url, &id, "a recorded game", |info| info.bracket()[game].status == Status::Played).await;
+    }
+    let bracket = info.bracket();
+    assert_eq!((bracket[6].stage, bracket[6].status), (Stage::SecondFinal, Status::Ready));
+    assert_eq!(bracket[6].role_of(&standings[0]), bracket[5].role_of(&standings[3]), "the finalists switch sides");
+    send(&mut sockets[0], record(&info, 6, &standings[3])).await;
+    until(&url, &id, "the second final", |info| info.cut.as_ref().is_some_and(|cut| cut.complete(&info.dropped))).await;
+    send(&mut sockets[0], ClientMessage::FinishTournament { tournament: id.clone() }).await;
+    let finished = until(&url, &id, "the end", |info| info.state == TournamentState::Finished).await;
+    assert_eq!(finished.places(), vec![standings[3], standings[0], standings[1], standings[2]]);
+
+    // A daemon restarted on the directory holds the cut.
+    stored(&dir, &id, "Finished").await;
+    let (again, _) = start(Some(dir.clone())).await;
+    assert_eq!(read(&again, &id).await, finished);
+    let _ = std::fs::remove_dir_all(&dir);
+}

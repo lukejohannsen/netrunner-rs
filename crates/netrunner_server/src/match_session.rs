@@ -492,6 +492,9 @@ impl MatchSession {
                         | ClientMessage::Unregister { .. }
                         | ClientMessage::OfferDraw { .. }
                         | ClientMessage::BeginRound { .. }
+                        | ClientMessage::BeginCut { .. }
+                        | ClientMessage::PickSide { .. }
+                        | ClientMessage::ReadLists { .. }
                         | ClientMessage::FinishTournament { .. }
                         | ClientMessage::Sit { .. }
                         | ClientMessage::RecordResult { .. }

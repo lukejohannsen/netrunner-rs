@@ -34,6 +34,11 @@
 //! is told who has dropped and leaves them out of the tables and the bye.
 //! Their unplayed table of the round they left is the caller's to settle
 //! (a forfeit, the policies' answer to a player who is not there).
+//!
+//! **The cut is `cut`**: the elimination bracket the top of these
+//! standings play once the Swiss is over, a fold as this is.
+
+pub mod cut;
 
 use std::collections::HashSet;
 use std::hash::Hash;

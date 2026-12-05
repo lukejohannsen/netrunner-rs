@@ -73,7 +73,8 @@ use netrunner_client::remote::{self, Attached, AttachedEvent, ConnectEvent, Conn
 use netrunner_client::settings::{format_name, FORMATS};
 use netrunner_core::format::NsgFormat;
 use netrunner_core::rules::{Side, Viewer};
-use netrunner_server::protocol::swiss::Outcome as TableOutcome;
+use netrunner_server::protocol::swiss::cut::Elimination;
+use netrunner_server::protocol::swiss::{Outcome as TableOutcome, Role as TableRole};
 use netrunner_server::protocol::{Level, LobbyInfo, Opponent, QueueMode, TournamentState};
 use netrunner_server::serve::{ServeOptions, Server};
 use netrunner_server::MatchSummary;
@@ -282,6 +283,12 @@ pub enum Control {
     FinishTournament,
     RecordResult(usize, TableOutcome),
     OfferDraw,
+    /// The cut: the organizer's cut, a game's side picked, the
+    /// opponent's lists asked for and put down.
+    BeginCut(u32, Elimination),
+    PickSide(usize, TableRole),
+    ReadLists,
+    CloseLists,
     /// The events (Phase 4 §11): one opened by its row; its page's
     /// buttons; the form's faction pills and a milestone's kind.
     OpenEvent(usize),
@@ -620,6 +627,10 @@ fn controls(
             Control::FinishTournament => Intent::FinishTournament,
             Control::RecordResult(table, outcome) => Intent::RecordResult(table, outcome),
             Control::OfferDraw => Intent::OfferDraw,
+            Control::BeginCut(size, elimination) => Intent::BeginCut(size, elimination),
+            Control::PickSide(game, role) => Intent::PickSide(game, role),
+            Control::ReadLists => Intent::ReadLists,
+            Control::CloseLists => Intent::CloseLists,
             Control::OpenEvent(index) => Intent::OpenEvent(index),
             Control::EnterEvent => Intent::EnterEvent,
             Control::QuitEvent => Intent::QuitEvent,
@@ -756,6 +767,9 @@ fn carry_out(outcome: Outcome, form: &mut OnlineForm, net: &mut Net, commands: &
             | Outcome::FinishTournament { .. }
             | Outcome::RecordResult { .. }
             | Outcome::OfferDraw { .. }
+            | Outcome::BeginCut { .. }
+            | Outcome::PickSide { .. }
+            | Outcome::ReadLists { .. }
             | Outcome::HoldEvent(_)
             | Outcome::EnterEvent(_)
             | Outcome::QuitEvent(_)
@@ -908,6 +922,9 @@ fn ask(world: &mut World, outcome: Outcome) {
         Outcome::FinishTournament { tournament } => connected.attached.finish_tournament(tournament),
         Outcome::RecordResult { tournament, table, outcome } => connected.attached.record_result(tournament, table, outcome),
         Outcome::OfferDraw { tournament } => connected.attached.offer_draw(tournament),
+        Outcome::BeginCut { tournament, size, elimination } => connected.attached.begin_cut(tournament, size, elimination),
+        Outcome::PickSide { tournament, game, role } => connected.attached.pick_side(tournament, game, role),
+        Outcome::ReadLists { tournament } => connected.attached.read_lists(tournament),
         Outcome::SetProfile { title, badge } => connected.attached.set_profile(title, badge),
         Outcome::Ladder(format) => connected.attached.ladder(format),
         Outcome::Admin(request) => connected.attached.admin(request),
@@ -1362,6 +1379,7 @@ fn net(
                 AttachedEvent::Lobbies(lobbies) => Intent::Lobbies(lobbies),
                 AttachedEvent::Tournaments(tournaments) => Intent::Tournaments(tournaments),
                 AttachedEvent::Tournament(info) => Intent::Tournament(info),
+                AttachedEvent::Lists(lists) => Intent::Lists(lists),
                 AttachedEvent::TournamentRefused(reason) | AttachedEvent::EventRefused(reason) => Intent::Refused(reason),
                 AttachedEvent::Admin(answer) => Intent::Admin(answer),
                 AttachedEvent::AdminRefused(reason) => Intent::AdminRefused(reason),
@@ -1659,7 +1677,7 @@ fn spawn_page(parent: &mut ChildSpawnerCommands, theme: &Theme, form: &OnlineFor
         Page::Tournaments | Page::Tournament | Page::MakeTournament | Page::Event | Page::MakeEvent => match &form.server {
             Some(server) => match form.page {
                 Page::Tournaments => spawn_tournaments(parent, theme, server),
-                Page::Tournament => spawn_tournament(parent, theme, server),
+                Page::Tournament => spawn_tournament(parent, theme, server, core),
                 Page::Event => spawn_event(parent, theme, form, server, pictures, core, images),
                 Page::MakeEvent => spawn_make_event(parent, theme, form),
                 _ => spawn_make_tournament(parent, theme, form),
@@ -2684,10 +2702,88 @@ fn spawn_tournaments(parent: &mut ChildSpawnerCommands, theme: &Theme, server: &
     });
 }
 
+/// The cut's section (Phase 4 §7 stage 6d): this key's line, the bracket
+/// a game a line — with the organizer's result for a game nobody played
+/// and the side for a higher seed to pick — then the player's own
+/// buttons, and the opponent's lists while they are up.
+fn spawn_cut(parent: &mut ChildSpawnerCommands, theme: &Theme, server: &ServerState, info: &netrunner_server::protocol::TournamentInfo, heading: String, core: &ClientCore) {
+    let playing = info.state == TournamentState::Cut;
+    section(parent, theme, heading, |section| {
+        if let Some(line) = tournament::round_line(info, server.key.as_ref()).filter(|_| playing) {
+            section.spawn((widgets::dim(theme, line), TextLayout::new(Justify::Left, LineBreak::WordBoundary)));
+        }
+        let (to_pick, to_record, mine) = (server.games_to_pick(), server.tables_to_record(), server.my_pick());
+        for game in info.bracket() {
+            let Some(line) = tournament::game_line(info, &game) else { continue };
+            section.spawn(widgets::row(12.0)).with_children(|row| {
+                row.spawn((widgets::label(theme, line), Node { flex_grow: 1.0, flex_shrink: 1.0, min_width: px(0), ..default() }, TextLayout::new(Justify::Left, LineBreak::WordBoundary)));
+                // The organizer's, for a higher seed who is not there to
+                // pick; the player's own pick is the row under the bracket.
+                if playing && to_pick.contains(&game.index) && mine != Some(game.index) {
+                    for (role, label) in [(TableRole::Corp, "Higher seed: Corp"), (TableRole::Runner, "Higher seed: Runner")] {
+                        row.spawn(widgets::small_button(theme, ButtonKind::Secondary, label, Control::PickSide(game.index, role)));
+                    }
+                }
+                if playing && to_record.contains(&game.index) {
+                    for (outcome, label) in [(TableOutcome::CorpWon, "Corp won"), (TableOutcome::RunnerWon, "Runner won"), (TableOutcome::Tie, "Tie")] {
+                        row.spawn(widgets::small_button(theme, ButtonKind::Secondary, label, Control::RecordResult(game.index, outcome)));
+                    }
+                }
+            });
+        }
+        for line in tournament::cut_result_lines(info) {
+            section.spawn(widgets::label(theme, line));
+        }
+        if !playing {
+            return;
+        }
+        if server.may_read_lists() && server.lists.is_none() {
+            section.spawn(widgets::row(12.0)).with_children(|row| {
+                row.spawn(widgets::styled_button(theme, ButtonKind::Secondary, "Read your opponent's lists", Val::Auto, Control::ReadLists));
+                row.spawn(widgets::dim(theme, "Both decks, as at a table: yours to read until the game begins."));
+            });
+        }
+        if let Some(game) = mine {
+            section.spawn(widgets::row(12.0)).with_children(|row| {
+                row.spawn(widgets::styled_button(theme, ButtonKind::Primary, "Play the Corp", Val::Auto, Control::PickSide(game, TableRole::Corp)));
+                row.spawn(widgets::styled_button(theme, ButtonKind::Secondary, "Play the Runner", Val::Auto, Control::PickSide(game, TableRole::Runner)));
+                row.spawn(widgets::dim(theme, "The side is yours to pick, as the higher seed."));
+            });
+        }
+        if server.may_sit() {
+            section.spawn(widgets::row(12.0)).with_children(|row| match server.searching.as_ref().and_then(|searching| searching.position) {
+                Some(_) => {
+                    row.spawn(widgets::dim(theme, "Seated — waiting for your opponent to sit…"));
+                    row.spawn(widgets::styled_button(theme, ButtonKind::Quiet, "Stand up", Val::Auto, Control::CancelSeek));
+                }
+                None => {
+                    row.spawn(widgets::styled_button(theme, ButtonKind::Primary, "Sit at your game", px(240), Control::Sit));
+                }
+            });
+        }
+        if server.may_drop() {
+            section.spawn(widgets::row(12.0)).with_children(|row| {
+                row.spawn(widgets::styled_button(theme, ButtonKind::Quiet, "Drop from the tournament", Val::Auto, Control::Unregister));
+                row.spawn(widgets::dim(theme, "Your opponent advances without a game; the games you played stand."));
+            });
+        }
+    });
+    if let Some(lists) = server.lists.as_ref().filter(|_| playing) {
+        section(parent, theme, "Your opponent's lists", |section| {
+            for line in lists.lines(info, CardBook::new(&core.registry, &core.catalog)) {
+                section.spawn((widgets::label(theme, if line.is_empty() { " ".to_string() } else { line }), TextLayout::new(Justify::Left, LineBreak::WordBoundary)));
+            }
+            section.spawn(widgets::row(12.0)).with_children(|row| {
+                row.spawn(widgets::styled_button(theme, ButtonKind::Quiet, "Put the lists down", Val::Auto, Control::CloseLists));
+            });
+        });
+    }
+}
+
 /// One tournament: its code, format and state, who holds it and where
 /// this key stands in it, its entrants, and — for a key that may — the
 /// two decks to lock in and Register, with Withdraw for an entrant.
-fn spawn_tournament(parent: &mut ChildSpawnerCommands, theme: &Theme, server: &ServerState) {
+fn spawn_tournament(parent: &mut ChildSpawnerCommands, theme: &Theme, server: &ServerState, core: &ClientCore) {
     let Some(info) = server.open_tournament() else {
         parent.spawn(widgets::heading(theme, "Tournament"));
         parent.spawn(widgets::dim(theme, "The server no longer lists it."));
@@ -2722,8 +2818,13 @@ fn spawn_tournament(parent: &mut ChildSpawnerCommands, theme: &Theme, server: &S
         // In the rounds the standings stand where the entrants did: they
         // fold off the rounds the server published (`swiss::standings`),
         // so what is drawn here is what anyone holding them would compute.
-        TournamentState::Playing { .. } | TournamentState::Finished | TournamentState::Cancelled => {
-            section(parent, theme, tournament::standings_heading(info.state), |section| {
+        TournamentState::Playing { .. } | TournamentState::Cut | TournamentState::Finished | TournamentState::Cancelled => {
+            // The bracket leads once there is one: it is what is being
+            // played, and the standings under it are how it was seeded.
+            if let Some(heading) = tournament::cut_heading(info) {
+                spawn_cut(parent, theme, server, info, heading, core);
+            }
+            section(parent, theme, tournament::standings_heading(info), |section| {
                 for (index, standing) in info.standings().iter().enumerate() {
                     section.spawn(widgets::label(theme, tournament::standing_row(info, index + 1, standing)));
                 }
@@ -2798,7 +2899,25 @@ fn spawn_tournament(parent: &mut ChildSpawnerCommands, theme: &Theme, server: &S
                     row.spawn(widgets::styled_button(theme, ButtonKind::Secondary, "End the tournament", Val::Auto, Control::FinishTournament));
                 }
             });
-            section.spawn(widgets::dim(theme, if info.state == TournamentState::Registering { "Beginning the first round closes registration and pairs everyone entered." } else { "The next round pairs by the standings; ending it makes them final." }));
+            section.spawn(widgets::dim(
+                theme,
+                match info.state {
+                    TournamentState::Registering => "Beginning the first round closes registration and pairs everyone entered.",
+                    TournamentState::Cut => "The cut is played out: ending the tournament makes its places final.",
+                    _ => "The next round pairs by the standings; ending it makes them final.",
+                },
+            ));
+            // The cut ends the Swiss: the top of the standings play an
+            // elimination bracket, seeded as they stand (1.1.6).
+            let cuts = server.cuts_on_offer();
+            if !cuts.is_empty() {
+                section.spawn((Node { flex_wrap: FlexWrap::Wrap, column_gap: px(12), row_gap: px(8), ..default() },)).with_children(|row| {
+                    for (size, elimination) in cuts {
+                        row.spawn(widgets::small_button(theme, ButtonKind::Secondary, tournament::cut_offer_label(size, elimination), Control::BeginCut(size, elimination)));
+                    }
+                });
+                section.spawn((widgets::dim(theme, "A cut ends the Swiss: the top of the standings play an elimination bracket, each game on lists both players have read."), TextLayout::new(Justify::Left, LineBreak::WordBoundary)));
+            }
         });
     }
     // Its organizer's, or an operator's (Phase 4 §12).

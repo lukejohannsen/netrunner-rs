@@ -240,6 +240,25 @@ pub enum ClientMessage {
     /// starts, when a result is recorded and with the round. Answered
     /// and pushed as `BeginRound` is.
     OfferDraw { tournament: String },
+    /// The organizer ends the Swiss and begins the cut (Phase 4 §7 stage
+    /// 6d): the top `size` of the standings among those who have not
+    /// dropped — 3, 4, 8 or 16 (Organized Play Policies 1.1.6) — play
+    /// an elimination bracket (`swiss::cut`), double unless the event is
+    /// casual and the cut a top 3 or 4 (1.1.9–1.1.10). Needs the round
+    /// being played complete. Answered and pushed as `BeginRound` is.
+    BeginCut { tournament: String, size: u32, elimination: swiss::cut::Elimination },
+    /// The side the higher seed plays in cut game `game`, where the
+    /// choice is theirs (`swiss::cut::Status::Pick`, 1.1.11): the higher
+    /// seed's own, or the organizer's for a player who is not there to
+    /// choose. Answered and pushed as `BeginRound` is.
+    PickSide { tournament: String, game: usize, role: swiss::Role },
+    /// Read the opponent's two lists before a cut game, as they are
+    /// handed across a table (1.1.8): this key's, for the opponent of
+    /// its game still to be played. Answered with `Lists`, and the
+    /// reading is recorded (`TournamentInfo::lists_read`); refused once
+    /// the game is under way, as the lists are taken back when it
+    /// begins, and outside the cut, where lists are private.
+    ReadLists { tournament: String },
     /// Every event the server holds, answered with `Events` (Phase 4
     /// §11).
     ListEvents,
@@ -339,8 +358,9 @@ pub enum AdminAnswer {
     Status(ServerStatus),
     /// `key`'s awards as they now stand, after a grant or a revoke.
     Awards { key: PublicKey, titles: Vec<Award>, badges: Vec<Award> },
-    /// A tournament as it now stands, after `SetPrizes`.
-    Tournament(TournamentInfo),
+    /// A tournament as it now stands, after `SetPrizes`. Boxed: it is
+    /// by far the largest answer here.
+    Tournament(Box<TournamentInfo>),
     /// The answer to `Results`.
     Results { key: PublicKey, games: Vec<GameResult> },
     /// Game `match_id` voided, and the ratings folded again from
@@ -911,6 +931,11 @@ pub enum ServerMessage {
     /// hold, a deck the format refuses, not the organizer, a round still
     /// open.
     TournamentRefused { reason: String },
+    /// The answer to `ReadLists`: the two decks the opponent registered,
+    /// and the salt they were committed under, so the reader can check
+    /// both against the commitment the tournament has published since
+    /// registration (`statements::deck_hash`).
+    Lists { tournament: String, game: usize, of: PublicKey, corp: Box<DeckFile>, runner: Box<DeckFile>, salt: String },
     /// The reply to `ListEvents`: every event the server holds, open ones
     /// first, and whether this connection's key may hold one (an
     /// operator's).
@@ -982,6 +1007,28 @@ pub struct TournamentInfo {
     /// finishes the tournament. By place, best first; empty, nothing
     /// but the standings.
     pub prizes: Vec<Prize>,
+    /// The cut, once the organizer has begun it (Phase 4 §7 stage 6d):
+    /// its seeds, its kind, and each game's pick and result. The bracket
+    /// is `swiss::cut::Cut::bracket`, on either end. A cut game is
+    /// addressed as a table of the round after the last Swiss round —
+    /// round `rounds.len()` from 0, table the game's index — in `seeds`,
+    /// in a seat's statement and in a receipt.
+    /// Boxed, so a tournament with no cut is no larger for it.
+    #[serde(default)]
+    pub cut: Option<Box<swiss::cut::Cut<PublicKey>>>,
+    /// Who has read their opponent's lists before which cut game
+    /// (`ClientMessage::ReadLists`, Organized Play Policies 1.1.8), in
+    /// the order they did: the server's record that it showed them.
+    #[serde(default)]
+    pub lists_read: Vec<ListRead>,
+}
+
+/// One reading of an opponent's lists before a cut game.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListRead {
+    /// Into the cut's games.
+    pub game: usize,
+    pub by: PublicKey,
 }
 
 /// A title or a badge for the entrant who finishes `place`th (from 1).
@@ -1048,8 +1095,23 @@ impl TournamentInfo {
     pub fn current_round(&self) -> Option<&swiss::Round<PublicKey>> {
         match self.state {
             TournamentState::Playing { round } => self.rounds.get(round as usize - 1),
-            TournamentState::Registering | TournamentState::Finished | TournamentState::Cancelled => None,
+            TournamentState::Registering | TournamentState::Cut | TournamentState::Finished | TournamentState::Cancelled => None,
         }
+    }
+
+    /// The cut's bracket as it stands, empty with no cut.
+    pub fn bracket(&self) -> Vec<swiss::cut::Game<PublicKey>> {
+        self.cut.as_ref().map_or_else(Vec::new, |cut| cut.bracket(&self.dropped))
+    }
+
+    /// Every entrant by place, best first: the cut's players by how far
+    /// they went, then everyone else as the Swiss left them. What a
+    /// prize's place is read off.
+    pub fn places(&self) -> Vec<PublicKey> {
+        let mut places = self.cut.as_ref().map_or_else(Vec::new, |cut| cut.placings(&self.dropped));
+        let rest: Vec<PublicKey> = self.standings().into_iter().map(|row| row.key).filter(|key| !places.contains(key)).collect();
+        places.extend(rest);
+        places
     }
 }
 
@@ -1062,6 +1124,11 @@ pub enum TournamentState {
     /// Round `round` (from 1) is paired and being played; the next is
     /// begun by the organizer once every table has a result.
     Playing { round: u32 },
+    /// The Swiss is over and the cut is being played
+    /// (`TournamentInfo::cut`): its games become ready as the bracket
+    /// feeds them, and the organizer ends the tournament once the last
+    /// has a winner.
+    Cut,
     /// The organizer ended it: the standings are final.
     Finished,
     /// Called off before it finished, by the organizer or an operator

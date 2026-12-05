@@ -302,6 +302,7 @@ impl App {
                 | ServerMessage::Tournaments { .. }
                 | ServerMessage::Tournament { .. }
                 | ServerMessage::TournamentRefused { .. }
+                | ServerMessage::Lists { .. }
                 | ServerMessage::Events { .. }
                 | ServerMessage::Event { .. }
                 | ServerMessage::EventRefused { .. }

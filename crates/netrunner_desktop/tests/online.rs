@@ -740,3 +740,105 @@ fn an_event_is_held_entered_and_a_match_found_from_the_pages() {
     until(&mut entrant, "the title in the profile", |app| app.world().resource::<Model>().0.server.as_ref().and_then(ServerState::known_profile).is_some_and(|profile| profile.titles.iter().any(|award| award.name == "Net-Slinger")));
     let _ = std::fs::remove_dir_all(&data);
 }
+
+/// The cut from the pages (Phase 4 §7 stage 6d): with the round recorded
+/// the organizer is offered the cuts four players fill, and the top four
+/// are drawn as a bracket; the first seed reads the fourth's lists, which
+/// are drawn held to the commitment and put down again, and picks a
+/// side, after which both of that game are offered their seat; the
+/// organizer picks for the other game and records it.
+#[test]
+fn the_cut_is_begun_read_and_picked_from_the_pages() {
+    use netrunner_server::protocol::swiss::cut::Elimination;
+    use netrunner_server::protocol::swiss::{Outcome, Role};
+    use netrunner_server::protocol::TournamentState;
+    use netrunner_server::serve::{ServeOptions, Server};
+    let data = std::env::temp_dir().join(format!("netrunner_desktop_cut_daemon_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&data);
+    let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(2).build().unwrap();
+    let address = runtime.block_on(async {
+        let options = ServeOptions { seed: Some(1), data_dir: Some(data.clone()), ..ServeOptions::default() };
+        let server = Server::bind("127.0.0.1:0", options).await.expect("an ephemeral port binds");
+        let address = format!("ws://{}", server.local_addr().unwrap());
+        tokio::spawn(server.run());
+        address
+    });
+    let tournament = |app: &App| app.world().resource::<Model>().0.server.as_ref().and_then(|server| server.open_tournament().cloned());
+    let key_of = |app: &App| app.world().resource::<Model>().0.server.as_ref().unwrap().key.unwrap();
+
+    // Four on the tournament's page, the first holding it, all entered.
+    let mut apps = Vec::new();
+    let mut dirs = Vec::new();
+    for (index, name) in ["cut_organizer", "cut_second", "cut_third", "cut_fourth"].into_iter().enumerate() {
+        let (mut app, dir) = headless_client(name);
+        dirs.push(dir);
+        app.world_mut().resource_mut::<Model>().0.address = address.clone();
+        tap_control(&mut app, Control::Go);
+        until(&mut app, "the server's key answer", |app| page(app) == Page::Dashboard && app.world().resource::<Model>().0.server.as_ref().is_some_and(|server| server.key.is_some()));
+        tap_control(&mut app, Control::Open(Page::Tournaments));
+        if index == 0 {
+            tap_control(&mut app, Control::Open(Page::MakeTournament));
+            app.world_mut().resource_mut::<Model>().0.make_tournament.name = "Cut".to_string();
+            tap_control(&mut app, Control::Go);
+        } else {
+            until(&mut app, "the list with one", |app| app.world().resource::<Model>().0.server.as_ref().is_some_and(|server| server.tournaments.len() == 1));
+            tap_control(&mut app, Control::OpenTournament(0));
+        }
+        until(&mut app, "the tournament's page", |app| page(app) == Page::Tournament && tournament(app).is_some());
+        until(&mut app, "the decks legal in its format", |app| app.world().resource::<Model>().0.server.as_ref().is_some_and(|server| !server.tournament_decks.is_empty()));
+        tap_control(&mut app, Control::Register);
+        until(&mut app, "the entry", |app| tournament(app).is_some_and(|info| info.entrants.len() == index + 1));
+        apps.push(app);
+    }
+    until(&mut apps[0], "four entered", |app| tournament(app).is_some_and(|info| info.entrants.len() == 4));
+    tap_control(&mut apps[0], Control::BeginRound);
+    until(&mut apps[0], "round 1", |app| tournament(app).is_some_and(|info| info.state == TournamentState::Playing { round: 1 }));
+    assert!(find::<Control>(&mut apps[0], |c| matches!(c, Control::BeginCut(..))).is_none(), "no cut over an open table");
+    for table in 0..2 {
+        tap_control(&mut apps[0], Control::RecordResult(table, Outcome::CorpWon));
+        until(&mut apps[0], "a recorded table", |app| tournament(app).is_some_and(|info| info.rounds[0].tables[table].result.is_some()));
+    }
+    until(&mut apps[0], "the cut on offer", |app| find::<Control>(app, |c| *c == Control::BeginCut(4, Elimination::Double)).is_some());
+    assert!(find::<Control>(&mut apps[0], |c| *c == Control::BeginCut(8, Elimination::Double)).is_none(), "four remain");
+    tap_control(&mut apps[0], Control::BeginCut(4, Elimination::Double));
+    for app in &mut apps {
+        until(app, "the cut", |app| tournament(app).is_some_and(|info| info.state == TournamentState::Cut));
+    }
+    let seeds = tournament(&apps[0]).unwrap().cut.unwrap().seeds;
+    let at = |key, apps: &[App]| apps.iter().position(|app| key_of(app) == key).unwrap();
+    let (first, fourth) = (at(seeds[0], &apps), at(seeds[3], &apps));
+    until(&mut apps[first], "the first seed's pick", |app| find::<Control>(app, |c| *c == Control::PickSide(0, Role::Corp)).is_some());
+    let shown = texts(&mut apps[first]);
+    for wanted in ["Game 1 · Upper bracket, round 1 · ", "The cut: you play ", "1. "] {
+        assert!(shown.iter().any(|text| text.starts_with(wanted)), "{wanted:?} is not drawn: {shown:?}");
+    }
+    assert!(shown.iter().any(|text| text == "THE CUT · TOP 4 · DOUBLE ELIMINATION") && shown.iter().any(|text| text == "STANDINGS AFTER THE SWISS"), "{shown:?}");
+    until(&mut apps[fourth], "the fourth seed's lists", |app| find::<Control>(app, |c| *c == Control::ReadLists).is_some());
+    assert!(find::<Control>(&mut apps[fourth], |c| *c == Control::Sit).is_none(), "no seat before the pick");
+    assert!(fourth == 0 || find::<Control>(&mut apps[fourth], |c| matches!(c, Control::PickSide(..))).is_none(), "the pick is the higher seed's");
+
+    // The first seed reads the fourth's lists, and puts them down.
+    tap_control(&mut apps[first], Control::ReadLists);
+    until(&mut apps[first], "the lists", |app| find::<Control>(app, |c| *c == Control::CloseLists).is_some());
+    let shown = texts(&mut apps[first]);
+    assert!(shown.iter().any(|text| text.starts_with("Both are the lists ") && text.ends_with(" committed to at registration.")), "{shown:?}");
+    assert!(shown.iter().any(|text| text.starts_with("3x ")), "a decklist is drawn: {shown:?}");
+    tap_control(&mut apps[first], Control::CloseLists);
+    until(&mut apps[first], "the lists put down", |app| find::<Control>(app, |c| *c == Control::CloseLists).is_none());
+    until(&mut apps[fourth], "the reading, pushed", |app| tournament(app).is_some_and(|info| info.lists_read.len() == 1));
+
+    // The pick settles the sides, and both are offered the seat.
+    tap_control(&mut apps[first], Control::PickSide(0, Role::Runner));
+    for index in [first, fourth] {
+        until(&mut apps[index], "the seat", |app| find::<Control>(app, |c| *c == Control::Sit).is_some());
+    }
+
+    // The organizer picks for the other game and records it.
+    until(&mut apps[0], "game 2's pick", |app| find::<Control>(app, |c| *c == Control::PickSide(1, Role::Corp)).is_some());
+    tap_control(&mut apps[0], Control::PickSide(1, Role::Corp));
+    until(&mut apps[0], "game 2 settled", |app| find::<Control>(app, |c| *c == Control::RecordResult(1, Outcome::CorpWon)).is_some());
+    assert!(find::<Control>(&mut apps[0], |c| *c == Control::FinishTournament).is_none(), "games remain");
+    tap_control(&mut apps[0], Control::RecordResult(1, Outcome::CorpWon));
+    until(&mut apps[0], "game 2 recorded", |app| tournament(app).is_some_and(|info| info.bracket()[1].winner.player() == Some(&seeds[1])));
+    let _ = std::fs::remove_dir_all(&data);
+}
