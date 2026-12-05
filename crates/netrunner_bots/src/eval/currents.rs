@@ -29,11 +29,17 @@
 //! playing a current over the opponent's is worth the toll that leaves
 //! with it, which no term has to say.
 //!
-//! This stage reads the prices. What a current prints as a trigger
-//! (Manhunt's trace, Rolling Brownout's credit), a blanked identity and
-//! the rest are later stages of the same entry; Interdiction's "cannot
-//! rez non-ice cards during the Runner's turn" is a prohibition, not a
-//! price, and is read with those.
+//! **A Corp current's triggers are read over its life too** (§85, stage
+//! 2): Manhunt's trace on the turn's first successful run, Kill Switch's
+//! on an agenda accessed, Death and Taxes' credit and Housekeeping's grip
+//! trash on the Runner's installs (`triggered`). This is the standing
+//! part, asked of a turn that has not begun; the run being priced at a
+//! leaf hears the same trigger as its own cost (`identities::run_
+//! success`), which is the margin of this turn's run on top of the turns
+//! to come, not the same toll twice. Rolling Brownout's credit, a Runner
+//! current's triggers, a blanked identity and the rest are later stages;
+//! Interdiction's "cannot rez non-ice cards during the Runner's turn" is
+//! a prohibition, not a price, and is read with those.
 
 use super::Weights;
 use netrunner_core::cards::CardRegistry;
@@ -240,8 +246,9 @@ pub(super) fn value(state: &GameState, registry: &CardRegistry, side: Side, w: &
     if w.future_credit_weight == 0.0 || (state.corp.play_area.is_empty() && state.runner.in_play.is_empty()) {
         return 0.0;
     }
-    let Some(toll) = toll(state, registry, horizon) else { return 0.0 };
-    match side {
+    let triggered = triggered(state, registry, horizon, side, w);
+    let Some(toll) = toll(state, registry, horizon) else { return triggered };
+    triggered + match side {
         Side::Corp => {
             toll.runner_credits * w.opponent_credit_weight + toll.runner_clicks * w.click_weight
                 - (toll.corp_credits - toll.corp_advances) * w.future_credit_weight
@@ -253,6 +260,68 @@ pub(super) fn value(state: &GameState, registry: &CardRegistry, side: Side, w: &
                 - toll.runner_clicks * w.click_weight
         }
     }
+}
+
+/// What the Corp's currents print as triggers is worth to `side` over the
+/// turns they are expected to last (stage 2 of the currents): a turn's
+/// run read as a lockdown's is (`identities::currents_on_a_runner_turn`),
+/// once a turn; an agenda access once — the access that ends a Corp
+/// current, since a steal is what trashes it (`CURRENT_LIFE`); and a
+/// Runner install as many times as the Runner is expected to install
+/// (`runner_installs`), a "first time each turn" once a turn at most. The Corp
+/// reads the pays at a lockdown's rates (`Pays::to_corp`), the Runner as
+/// its own run's (`Pays::to_runner`, damage at a trap's rate).
+///
+/// Asked of a turn that has not begun, as the prices are, so Manhunt's
+/// "the first time each turn" reads the same before the Runner's first
+/// successful run and after it. Kill Switch's "or scored" is not read: a
+/// score is the Corp's own action, inside the line it plans.
+fn triggered(state: &GameState, registry: &CardRegistry, horizon: u32, side: Side, w: &Weights) -> f64 {
+    if !state.corp.play_area.iter().any(|played| definition(registry, &played.card).is_some_and(|def| !def.triggers.is_empty())) {
+        return 0.0;
+    }
+    let life = horizon.min(CURRENT_LIFE);
+    if life == 0 {
+        return 0.0;
+    }
+    let new_turn = as_a_new_turn(state);
+    let (run, access) = super::identities::currents_on_a_runner_turn(&new_turn, registry);
+    let (first_install, each_install) = super::identities::currents_on_a_runner_install(&new_turn, registry);
+    // The seat's own credits at the rate of a credit it is yet to have
+    // (`future_credit_weight`), as `value` reads a toll's: they are paid
+    // on turns to come, and a trigger's credits are worth no more than a
+    // price's (found in review: Manhunt's 2[credit] read at the rate of a
+    // credit in hand outweighed Service Outage's at the same distance).
+    let worth = |pays: super::identities::Pays| match side {
+        // A card or a click of the Runner's at a click, as `value` reads
+        // a toll's: `to_corp` is a lockdown's, which takes neither.
+        Side::Corp => {
+            pays.to_corp(w) - f64::from(pays.runner_cards + pays.runner_clicks) * w.click_weight
+                + f64::from(pays.corp_credits) * (w.future_credit_weight - w.own_credit_weight)
+        }
+        Side::Runner => {
+            pays.to_runner(w) - f64::from(pays.damage - pays.core_damage) * w.known_trap_damage_weight
+                + f64::from(pays.runner_credits) * (w.future_credit_weight - w.own_credit_weight)
+        }
+    };
+    let life = f64::from(life);
+    // The Runner's installs while the current lasts: the ones it holds,
+    // and its draws' share of them at what its stack averages — the cards
+    // `toll` prices an install cost on. A "first time each turn" is heard
+    // on no more turns than that.
+    let installs = runner_installs(state, registry, life);
+    worth(run) * life + worth(access) + worth(first_install) * installs.min(life) + worth(each_install) * installs
+}
+
+/// The installs the Runner is expected to make over `life` turns: the
+/// cards in its grip that are installed rather than played, and the share
+/// of them in its stack at `DRAWS_A_TURN`.
+fn runner_installs(state: &GameState, registry: &CardRegistry, life: f64) -> f64 {
+    let installed = |id: &CardId| registry.get(id).is_some_and(|def| matches!(def.card_type, CardType::Program | CardType::Hardware | CardType::Resource));
+    let held = state.runner.grip.iter().filter(|id| installed(id)).count() as f64;
+    let stack = &state.runner.stack;
+    let share = if stack.is_empty() { 0.0 } else { stack.iter().filter(|id| installed(id)).count() as f64 / stack.len() as f64 };
+    held + share * DRAWS_A_TURN * life
 }
 
 #[cfg(test)]
@@ -281,7 +350,7 @@ mod tests {
         let mut state = GameState::new(0);
         assert_eq!(toll(&state, &pool, 9), None);
         corp_current(&mut state, "manhunt");
-        assert_eq!(toll(&state, &pool, 9), None, "a trigger is a later stage's");
+        assert_eq!(toll(&state, &pool, 9), None, "a trigger is `triggered`'s, not a price");
         corp_current(&mut state, "next_activation_command");
         assert_eq!(toll(&state, &pool, 9), None, "a lockdown");
         assert_eq!(value(&state, &pool, Side::Corp, &guide(), 9), 0.0);
@@ -418,5 +487,92 @@ mod tests {
         let w = Weights::default().at_the_guides_rate();
         assert_eq!(value(&state, &pool, Side::Corp, &w, 9), 0.0);
         assert!((value(&state, &pool, Side::Runner, &w, 9) - (w.opponent_credit_weight + w.click_weight)).abs() < 1e-9);
+    }
+
+    /// Manhunt: "the first time the Runner makes a successful run each
+    /// turn, Trace[2]. If successful, give the Runner 1 tag." Read at the
+    /// Corp's opening spend of nothing, a Runner with no link and the
+    /// credits to meet it spends 2[credit] a turn rather than take the
+    /// tag; one that cannot takes the tag; link 2 meets it for nothing.
+    #[test]
+    fn manhunt_is_a_trace_a_turn() {
+        use crate::eval::identities::{currents_on_a_runner_turn, Pays};
+        let pool = pool();
+        let mut state = GameState::new(0);
+        corp_current(&mut state, "manhunt");
+        state.runner.resources.credits = netrunner_core::rules::Credits(5);
+        assert_eq!(currents_on_a_runner_turn(&state, &pool), (Pays { runner_credits: -2, ..Pays::default() }, Pays::default()));
+        let w = guide();
+        let worth = value(&state, &pool, Side::Corp, &w, 9);
+        assert!((worth - 2.0 * f64::from(CURRENT_LIFE) * w.opponent_credit_weight).abs() < 1e-9, "{worth}");
+        assert!(value(&state, &pool, Side::Runner, &w, 9) < 0.0);
+        assert_eq!(value(&state, &pool, Side::Corp, &Weights::default(), 9), 0.0, "zero at the default weights");
+
+        state.runner.resources.credits = netrunner_core::rules::Credits(1);
+        assert_eq!(currents_on_a_runner_turn(&state, &pool).0, Pays { tags: 1, ..Pays::default() }, "a trace it cannot meet succeeds");
+        assert!((value(&state, &pool, Side::Corp, &w, 9) - f64::from(CURRENT_LIFE) * (w.click_weight + 2.0 * w.opponent_credit_weight)).abs() < 1e-9);
+
+        // The Runner's first successful run this turn does not spend it.
+        let mut ran = GameState::new(0);
+        netrunner_core::rules::dispatch_event(&mut ran, &pool, &netrunner_core::rules::GameEvent::RunSucceeded { server: ServerId::Hq }).expect("dispatched");
+        assert!(ran.this_turn.times(netrunner_core::dsl::Trigger::OnSuccessfulRun) > 0, "the turn holds a successful run");
+        ran.runner.resources.credits = state.runner.resources.credits;
+        corp_current(&mut ran, "manhunt");
+        assert_eq!(value(&ran, &pool, Side::Corp, &w, 9), value(&state, &pool, Side::Corp, &w, 9));
+    }
+
+    /// Kill Switch: "whenever an agenda is accessed or scored, Trace[3].
+    /// If successful, do 1 core damage." The access is read once over the
+    /// current's life — the steal that ends it — and the run not at all.
+    #[test]
+    fn kill_switch_is_a_trace_on_the_access_that_ends_it() {
+        use crate::eval::identities::{currents_on_a_runner_turn, Pays};
+        let pool = pool();
+        let mut state = GameState::new(0);
+        corp_current(&mut state, "kill_switch");
+        state.runner.resources.credits = netrunner_core::rules::Credits(5);
+        assert_eq!(currents_on_a_runner_turn(&state, &pool), (Pays::default(), Pays { runner_credits: -3, ..Pays::default() }));
+        state.runner.resources.credits = netrunner_core::rules::Credits(2);
+        assert_eq!(currents_on_a_runner_turn(&state, &pool).1, Pays { damage: 1, core_damage: 1, ..Pays::default() });
+        let w = guide();
+        assert!((value(&state, &pool, Side::Corp, &w, 9) - w.core_damage_weight).abs() < 1e-9);
+    }
+
+    /// A lockdown's run reading leaves a current to this module, so
+    /// Manhunt is not read twice.
+    #[test]
+    fn a_current_is_not_read_as_a_lockdown() {
+        let pool = pool();
+        let mut state = GameState::new(0);
+        corp_current(&mut state, "manhunt");
+        assert_eq!(crate::eval::identities::lockdowns_on_the_next_run(&state, &pool), crate::eval::identities::Pays::default());
+    }
+
+    /// Death and Taxes: "whenever the Runner installs a card … you may gain
+    /// 1[credit]" — a credit for each install the Runner holds and for its
+    /// draws' share of installs. Housekeeping: "the first time each turn
+    /// the Runner installs a card, they trash 1 card from the grip" — a
+    /// card on each turn the Runner installs, no more than once a turn.
+    #[test]
+    fn a_runner_install_is_heard_as_often_as_the_runner_installs() {
+        let pool = pool();
+        let w = guide();
+        let mut state = GameState::new(0);
+        state.runner.grip = vec![id("daily_casts"), id("corroder"), id("sure_gamble")];
+        state.runner.stack = vec![id("sure_gamble"), id("corroder")];
+        let installs = 2.0 + 0.5 * f64::from(CURRENT_LIFE);
+        assert!((runner_installs(&state, &pool, f64::from(CURRENT_LIFE)) - installs).abs() < 1e-9);
+
+        corp_current(&mut state, "death_and_taxes");
+        let worth = value(&state, &pool, Side::Corp, &w, 9);
+        assert!((worth - installs * w.future_credit_weight).abs() < 1e-9, "{worth}");
+
+        corp_current(&mut state, "housekeeping");
+        let tidy = value(&state, &pool, Side::Runner, &w, 9);
+        assert!((tidy + f64::from(CURRENT_LIFE) * w.click_weight).abs() < 1e-9, "a card a turn, four turns: {tidy}");
+        assert!((value(&state, &pool, Side::Corp, &w, 9) + tidy).abs() < 1e-9, "and the Corp reads the same cards");
+        state.runner.grip.clear();
+        state.runner.stack.clear();
+        assert_eq!(value(&state, &pool, Side::Runner, &w, 9), 0.0, "nothing to install, nothing heard");
     }
 }

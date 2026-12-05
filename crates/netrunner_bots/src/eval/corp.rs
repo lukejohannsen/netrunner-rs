@@ -769,12 +769,7 @@ fn lockdown_tax(state: &GameState, registry: &CardRegistry, w: &Weights) -> f64 
     if pays == identities::Pays::default() {
         return 0.0;
     }
-    let tag = w.click_weight + 2.0 * w.opponent_credit_weight;
-    -f64::from(pays.runner_credits) * w.opponent_credit_weight
-        + f64::from(pays.corp_credits) * w.own_credit_weight
-        + f64::from(pays.damage - pays.core_damage) * w.known_trap_damage_weight
-        + f64::from(pays.core_damage) * w.core_damage_weight
-        + f64::from(pays.tags) * tag
+    pays.to_corp(w)
 }
 
 /// What the lockdowns in play add to the break credits of the Runner's
