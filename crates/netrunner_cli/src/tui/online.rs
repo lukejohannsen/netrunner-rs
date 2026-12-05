@@ -2354,10 +2354,6 @@ impl OnlineScreen {
 }
 
 impl OnlineScreen {
-    /// A tournament's page: its code, format and state, who holds it and
-    /// where this key stands in it, its entrants, and under them the rows
-    /// — the two decks to lock in and Register, Withdraw for an entrant,
-    /// and the list read again.
     /// The opponent's lists, over the tournament's page: whose they are,
     /// whether they hold to the commitment, and each deck as a decklist.
     fn draw_lists(&self, frame: &mut Frame, area: Rect, tournament: &TournamentPage) {
@@ -2368,6 +2364,10 @@ impl OnlineScreen {
         frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)).wrap(Wrap { trim: false }).block(Block::default().borders(Borders::ALL).title("Your opponent's lists")), area);
     }
 
+    /// A tournament's page: its code, format and state, who holds it and
+    /// where this key stands in it, its entrants, and under them the rows
+    /// — the two decks to lock in and Register, Withdraw for an entrant,
+    /// and the list read again.
     fn draw_tournament(&self, frame: &mut Frame, area: Rect, page: &ServerPage, tournament: &TournamentPage) {
         let info = &tournament.info;
         let bold = |text: String| Line::from(Span::styled(text, Style::default().add_modifier(Modifier::BOLD)));
