@@ -74,10 +74,7 @@ pub(crate) fn corp<'a>(state: &'a GameState, registry: &'a CardRegistry) -> impl
         .corp
         .identity
         .iter()
-        .filter(|_| {
-            !crate::rules::lingering::loses_abilities(state, crate::rules::state::InstallId::CORP_IDENTITY)
-                && !current_takes(state, registry, crate::rules::state::InstallId::CORP_IDENTITY)
-        })
+        .filter(|_| identity_has_abilities(state, registry, Side::Corp))
         .map(|card| ActiveCard { side: Side::Corp, card, install: None, server: None, place: Place::Identity });
     let scored = state.corp.scored_agendas.iter().filter(|scored| scored.as_agenda.is_none()).map(|scored| ActiveCard {
         side: Side::Corp,
@@ -122,12 +119,34 @@ pub(crate) fn corp<'a>(state: &'a GameState, registry: &'a CardRegistry) -> impl
     identity.chain(scored).chain(installed).chain(conditions).chain(in_play)
 }
 
+/// Whether `side`'s identity has its abilities: there is one, and no
+/// lingering effect (Direct Access) or current (Employee Strike, Cerebral
+/// Static) takes them. The question [`corp`] and [`runner`] put before an
+/// identity is asked for anything, public for the bots, which read what an
+/// identity prints at moments the planned line does not reach
+/// (`netrunner_bots::eval::identities`) and had read a blanked one as if
+/// it still spoke.
+pub fn identity_has_abilities(state: &GameState, registry: &CardRegistry, side: Side) -> bool {
+    match side {
+        Side::Corp => {
+            state.corp.identity.is_some()
+                && !crate::rules::lingering::loses_abilities(state, crate::rules::state::InstallId::CORP_IDENTITY)
+                && !current_takes(state, registry, crate::rules::state::InstallId::CORP_IDENTITY)
+        }
+        Side::Runner => {
+            state.runner.identity.is_some()
+                && !crate::rules::lingering::loses_abilities(state, crate::rules::state::InstallId::RUNNER_IDENTITY)
+                && !current_takes_runner_identity(state, registry)
+        }
+    }
+}
+
 pub(crate) fn runner<'a>(state: &'a GameState, registry: &'a CardRegistry) -> impl Iterator<Item = ActiveCard<'a>> + 'a {
     let identity = state
         .runner
         .identity
         .iter()
-        .filter(|_| !crate::rules::lingering::loses_abilities(state, crate::rules::state::InstallId::RUNNER_IDENTITY) && !current_takes_runner_identity(state, registry))
+        .filter(|_| identity_has_abilities(state, registry, Side::Runner))
         .map(|card| ActiveCard { side: Side::Runner, card, install: None, server: None, place: Place::Identity });
     let rig = state.runner.rig.iter().map(|installed| ActiveCard {
         side: Side::Runner,

@@ -37,17 +37,27 @@
 //! part, asked of a turn that has not begun; the run being priced at a
 //! leaf hears the same trigger as its own cost (`identities::run_
 //! success`), which is the margin of this turn's run on top of the turns
-//! to come, not the same toll twice. Rolling Brownout's credit, a Runner
-//! current's triggers, a blanked identity and the rest are later stages;
-//! Interdiction's "cannot rez non-ice cards during the Runner's turn" is
-//! a prohibition, not a price, and is read with those.
+//! to come, not the same toll twice.
+//!
+//! **Stage 3** (§87) read what the first two had no word for: a Runner's
+//! event (Rolling Brownout's credit), a Runner current's trigger at the
+//! steals to come (Another Day, Another Paycheck), an identity a current
+//! blanks (Employee Strike, Cerebral Static: what it would have printed
+//! about a run and a steal, its own credits, its prices), the damage a
+//! current adds (Defective Brainchips), a boost kept for the run (System
+//! Seizure), bad publicity the Corp is considered to have (Corporate
+//! Scandal), the Corp's hand size (Itinerant Protesters), the cards the
+//! Corp holds as installs to come (Traffic Jam, Hacktivist Meeting), and
+//! a text a current gained (Media Blitz). Interdiction's "cannot rez
+//! non-ice cards during the Runner's turn" is a prohibition, not a price,
+//! and is not read: nothing prices the rez of an upgrade during a run.
 
 use super::Weights;
 use netrunner_core::cards::CardRegistry;
-use netrunner_core::dsl::{CardDefinition, CardId, CardSubtype, CardType, ContinuousKind, Cost, RecurringCredits};
+use netrunner_core::dsl::{CardDefinition, CardId, CardSubtype, CardType, ContinuousKind, Cost, DamageType, Effect, RecurringCredits};
 use netrunner_core::rules::continuous;
 use netrunner_core::rules::turn_log::TurnLog;
-use netrunner_core::rules::{CorpState, GameState, InstallSlot, RunnerState, ServerId, Side};
+use netrunner_core::rules::{CorpState, GameState, InstallSlot, InstalledCard, RunnerState, ServerId, Side};
 
 /// The turns of its opponent's a current is in play for: until that
 /// opponent steals or scores an agenda, or the game ends. One number for
@@ -71,6 +81,12 @@ const CURRENT_LIFE: u32 = 4;
 /// may never see.
 const DRAWS_A_TURN: f64 = 1.0;
 
+/// The Runner turns a steal takes, for the steals a Runner current is
+/// heard at (Another Day, Another Paycheck) and a blanked identity would
+/// have been: over the whole pool's pass `CURRENT_LIFE` is read from, 14.1
+/// Runner turns a game and 3.0 steals.
+const RUNNER_TURNS_A_STEAL: f64 = 4.7;
+
 /// What the currents in play take from each player over the turns they
 /// are expected to last, in the units the players pay in. A positive
 /// number is taken from that player; a negative one is given.
@@ -93,10 +109,29 @@ pub(super) struct Toll {
     /// for the same reason: its terms ask
     /// `continuous::advancement_requirement` of the table as it is.
     pub corp_advances: f64,
+    /// What the currents take off the Corp's maximum hand size (Itinerant
+    /// Protesters' "−1 maximum hand size for each bad publicity"), read as
+    /// the Runner's is (`fundamentals::runner_hand_size_lost`): at the
+    /// weight of the core damage that would take as much.
+    pub corp_hand_size: f64,
+    /// Core damage the currents add to what the Corp's cards will do
+    /// (Defective Brainchips' "the first time each turn the Runner would
+    /// suffer core damage, increase that damage by 1").
+    pub runner_core_damage: f64,
 }
 
 fn definition<'a>(registry: &'a CardRegistry, id: &CardId) -> Option<&'a CardDefinition> {
     registry.get(id).filter(|def| def.subtypes.contains(&CardSubtype::Current))
+}
+
+/// The texts a current in play speaks with: its own, and the one it gained
+/// (Media Blitz's agenda, `PlayedOperation::text_of`), which the engine's
+/// questions already read as the current's. Nothing for a card that is not
+/// a current.
+fn texts<'a>(registry: &'a CardRegistry, played: &'a netrunner_core::rules::PlayedOperation) -> impl Iterator<Item = &'a CardDefinition> + 'a {
+    let current = definition(registry, &played.card);
+    let gained = current.and(played.text_of.as_ref()).and_then(|id| registry.get(id));
+    current.into_iter().chain(gained)
 }
 
 /// Whether `def` prints a price one of this module's questions asks, or
@@ -107,7 +142,17 @@ fn prices(def: &CardDefinition) -> bool {
         || def.continuous.iter().any(|effect| {
             matches!(
                 effect.kind,
-                ContinuousKind::RunCost(_) | ContinuousKind::InstallCost(_) | ContinuousKind::PlayCost(_) | ContinuousKind::AdvancementRequirement(_) | ContinuousKind::AdditionalRezCost(_)
+                ContinuousKind::RunCost(_)
+                    | ContinuousKind::InstallCost(_)
+                    | ContinuousKind::PlayCost(_)
+                    | ContinuousKind::AdvancementRequirement(_)
+                    | ContinuousKind::AdditionalRezCost(_)
+                    | ContinuousKind::BadPublicity(_)
+                    | ContinuousKind::HandSize(_)
+                    | ContinuousKind::DamageDone { .. }
+                    // A blanked card's prices (Kate "Mac" McCaffrey's
+                    // discount under Cerebral Static) are the table's.
+                    | ContinuousKind::LosesAbilities
             )
         })
 }
@@ -167,8 +212,8 @@ fn added<'a>(with: &'a GameState, bare: &'a GameState, registry: &'a CardRegistr
 /// price. `horizon` is the turns the stage expects (`stage::horizon`); a
 /// current lasts no longer than the game.
 pub(super) fn toll(state: &GameState, registry: &CardRegistry, horizon: u32) -> Option<Toll> {
-    let corp = state.corp.play_area.iter().filter_map(|played| definition(registry, &played.card)).map(|def| (Side::Corp, def));
-    let runner = state.runner.in_play.iter().filter_map(|played| definition(registry, &played.card)).map(|def| (Side::Runner, def));
+    let corp = state.corp.play_area.iter().flat_map(|played| texts(registry, played)).map(|def| (Side::Corp, def));
+    let runner = state.runner.in_play.iter().flat_map(|played| texts(registry, played)).map(|def| (Side::Runner, def));
     let currents: Vec<(Side, &CardDefinition)> = corp.chain(runner).filter(|(_, def)| prices(def)).collect();
     if currents.is_empty() {
         return None;
@@ -192,6 +237,28 @@ pub(super) fn toll(state: &GameState, registry: &CardRegistry, horizon: u32) -> 
     toll.runner_credits += credits * life;
     toll.runner_clicks += clicks * life;
 
+    // Bad publicity the Corp is considered to have (Corporate Scandal): a
+    // credit to the Runner for each run it makes (CR 6.9.1b), a run a turn,
+    // as `runner::bad_publicity_worth` reads the Corp's own over the
+    // horizon.
+    toll.runner_credits -= f64::from(continuous::bad_publicity(&with, registry)) * life - f64::from(continuous::bad_publicity(&bare, registry)) * life;
+
+    // The Corp's maximum hand size. The Runner's is the evaluator's own
+    // term (`fundamentals::runner_hand_size_lost`), which reads the table
+    // as it is, current and all, so it is not read twice here.
+    toll.corp_hand_size = f64::from(continuous::hand_size(&bare, registry, Side::Corp) - continuous::hand_size(&with, registry, Side::Corp)).max(0.0);
+
+    // Core damage the Corp's cards will do: once for each card it has
+    // installed or holds that does any, and on no more turns than the
+    // current lasts, at what the currents add to a point of it. A first
+    // time each turn is asked of a turn that has not begun, as every price
+    // here is.
+    let more = continuous::damage_done(&with, registry, Side::Corp, DamageType::Brain) - continuous::damage_done(&bare, registry, Side::Corp, DamageType::Brain);
+    if more != 0 {
+        let sources = state.corp.installed.iter().map(|installed| &installed.card).chain(&state.corp.hq).filter(|id| registry.get(id).is_some_and(deals_core_damage)).count();
+        toll.runner_core_damage = f64::from(more) * (sources as f64).min(life);
+    }
+
     // Its own credits, a turn (Net Celebrity's 1[recurring-credit]).
     for (side, def) in &currents {
         let credits = f64::from(def.recurring_credits.and_then(RecurringCredits::printed).unwrap_or(0)) * life;
@@ -210,30 +277,95 @@ pub(super) fn toll(state: &GameState, registry: &CardRegistry, horizon: u32) -> 
     toll.corp_credits += added(&with, &bare, registry, &state.corp.hq).sum::<f64>() + mean(&state.corp.r_and_d) * DRAWS_A_TURN * life;
 
     for installed in &state.corp.installed {
-        // An advancement is a click and a credit (Traffic Jam).
-        if let (Some(with), Some(bare)) = (continuous::advancement_requirement(&with, registry, installed.install_id), continuous::advancement_requirement(&bare, registry, installed.install_id)) {
-            let more = f64::from(with - bare);
-            toll.corp_credits += more;
-            toll.corp_clicks += more;
-            toll.corp_advances += more;
-        }
-        // A card out of HQ to rez what is not ice (Hacktivist Meeting).
-        // An agenda is never rezzed, so it never pays.
-        let agenda = registry.get(&installed.card).is_some_and(|def| def.card_type == CardType::Agenda);
-        if !installed.rezzed && installed.slot != InstallSlot::Ice && !agenda {
-            let cards = |state: &GameState| -> f64 {
-                continuous::rez_costs(state, registry, installed.install_id)
-                    .iter()
-                    .map(|(cost, ..)| match cost {
-                        Cost::TrashRandomFromHq { count, .. } => f64::from(*count),
-                        _ => 0.0,
-                    })
-                    .sum()
-            };
-            toll.corp_cards += cards(&with) - cards(&bare);
+        let (more, cards) = corp_install_toll(&with, &bare, registry, installed);
+        toll.corp_credits += more;
+        toll.corp_clicks += more;
+        toll.corp_advances += more;
+        toll.corp_cards += cards;
+    }
+    // The agendas, assets and upgrades the Corp holds are installs to come
+    // while the current lasts, each asked as if it were on the table: an
+    // agenda Traffic Jam lengthens is one the Corp has yet to install as
+    // often as one it has, and so is an asset Hacktivist Meeting taxes. The
+    // Corp's own chair reads none of it as `corp_advances`, since its
+    // terms ask the table it will have when the card is installed.
+    if currents.iter().any(|(_, def)| def.continuous.iter().any(|effect| matches!(effect.kind, ContinuousKind::AdvancementRequirement(_) | ContinuousKind::AdditionalRezCost(_)))) {
+        for card in &state.corp.hq {
+            if registry.get(card).is_some_and(|def| matches!(def.card_type, CardType::Agenda | CardType::Asset | CardType::Upgrade)) {
+                let (with, bare, installed) = (as_installed(&with, card), as_installed(&bare, card), held_install(&with, card));
+                let (more, cards) = corp_install_toll(&with, &bare, registry, &installed);
+                toll.corp_credits += more;
+                toll.corp_clicks += more;
+                toll.corp_cards += cards;
+            }
         }
     }
     Some(toll)
+}
+
+/// Whether `def` does core damage anywhere in its text: a subroutine, an
+/// ability or a trigger (Neural Katana's "do 3 core damage", an
+/// ambush's).
+fn deals_core_damage(def: &CardDefinition) -> bool {
+    let mut found = false;
+    let mut see = |effect: &Effect| found |= matches!(effect, Effect::DealDamage(DamageType::Brain, _));
+    def.triggers.iter().flat_map(|trigger| &trigger.effects).for_each(|effect| effect.for_each_effect(&mut see));
+    def.abilities.iter().for_each(|ability| ability.effect.for_each_effect(&mut see));
+    def.subroutines.iter().for_each(|subroutine| subroutine.effect.for_each_effect(&mut see));
+    found
+}
+
+/// What the currents add to one Corp install's price: the advancements
+/// an agenda needs beyond its printed requirement (Traffic Jam), each a
+/// click and a credit, and the cards out of HQ its rez costs if it is not
+/// ice and not yet rezzed (Hacktivist Meeting). An agenda is never rezzed,
+/// so it never pays the second.
+fn corp_install_toll(with: &GameState, bare: &GameState, registry: &CardRegistry, installed: &InstalledCard) -> (f64, f64) {
+    let mut more = 0.0;
+    if let (Some(with), Some(bare)) = (continuous::advancement_requirement(with, registry, installed.install_id), continuous::advancement_requirement(bare, registry, installed.install_id)) {
+        more = f64::from(with) - f64::from(bare);
+    }
+    let agenda = registry.get(&installed.card).is_some_and(|def| def.card_type == CardType::Agenda);
+    let mut cards = 0.0;
+    if !installed.rezzed && installed.slot != InstallSlot::Ice && !agenda {
+        let trashed = |state: &GameState| -> f64 {
+            continuous::rez_costs(state, registry, installed.install_id)
+                .iter()
+                .map(|(cost, ..)| match cost {
+                    Cost::TrashRandomFromHq { count, .. } => f64::from(*count),
+                    _ => 0.0,
+                })
+                .sum()
+        };
+        cards = trashed(with) - trashed(bare);
+    }
+    (more, cards)
+}
+
+/// The install a held Corp card would be: unrezzed, in the root of a
+/// remote of its own, under the next handle `state` would mint — so the
+/// same handle on the table with the current and without it.
+fn held_install(state: &GameState, card: &CardId) -> InstalledCard {
+    let remote = state.corp.installed.iter().filter_map(|installed| match installed.server {
+        ServerId::Remote(n) => Some(n + 1),
+        _ => None,
+    });
+    InstalledCard {
+        card: card.clone(),
+        install_id: netrunner_core::rules::InstallId(state.next_install_id),
+        server: ServerId::Remote(remote.max().unwrap_or(0)),
+        slot: InstallSlot::Root,
+        ..Default::default()
+    }
+}
+
+/// `state` with `card` from HQ installed as `held_install` says, for the
+/// engine's own questions about an install it does not have yet.
+fn as_installed(state: &GameState, card: &CardId) -> GameState {
+    let mut installed = state.clone();
+    installed.corp.installed.push(held_install(state, card));
+    installed.next_install_id += 1;
+    installed
 }
 
 /// What the currents in play are worth to `side`: what they take from the
@@ -254,9 +386,13 @@ pub(super) fn value(state: &GameState, registry: &CardRegistry, side: Side, w: &
             toll.runner_credits * w.opponent_credit_weight + toll.runner_clicks * w.click_weight
                 - (toll.corp_credits - toll.corp_advances) * w.future_credit_weight
                 - (toll.corp_clicks - toll.corp_advances + toll.corp_cards) * w.click_weight
+                - toll.corp_hand_size * w.core_damage_weight
+                + toll.runner_core_damage * w.core_damage_weight
         }
         Side::Runner => {
             (toll.corp_credits + toll.corp_cards) * w.opponent_credit_weight + toll.corp_clicks * w.click_weight
+                + toll.corp_hand_size * w.core_damage_weight
+                - toll.runner_core_damage * w.core_damage_weight
                 - (toll.runner_credits - toll.runner_held_installs) * w.future_credit_weight
                 - toll.runner_clicks * w.click_weight
         }
@@ -278,7 +414,10 @@ pub(super) fn value(state: &GameState, registry: &CardRegistry, side: Side, w: &
 /// successful run and after it. Kill Switch's "or scored" is read for
 /// each agenda the Corp has installed (`corp_scores`).
 fn triggered(state: &GameState, registry: &CardRegistry, horizon: u32, side: Side, w: &Weights) -> f64 {
-    if !state.corp.play_area.iter().any(|played| definition(registry, &played.card).is_some_and(|def| !def.triggers.is_empty())) {
+    let speaks = |played: &netrunner_core::rules::PlayedOperation| texts(registry, played).any(|def| !def.triggers.is_empty());
+    let (corp, runner) = (state.corp.play_area.iter().any(speaks), state.runner.in_play.iter().any(speaks));
+    let blanks = blanked_identities(state, registry);
+    if !corp && !runner && blanks == [false, false] {
         return 0.0;
     }
     let life = horizon.min(CURRENT_LIFE);
@@ -309,11 +448,120 @@ fn triggered(state: &GameState, registry: &CardRegistry, horizon: u32, side: Sid
     // The Runner's installs while the current lasts: the ones it holds,
     // and its draws' share of them at what its stack averages — the cards
     // `toll` prices an install cost on. A "first time each turn" is heard
-    // on no more turns than that.
-    let installs = runner_installs(state, registry, life);
+    // on no more turns than that. Its events the same way (Rolling
+    // Brownout's "the first time the Runner plays an event each turn").
+    let installs = runner_cards(state, registry, life, &|kind| matches!(kind, CardType::Program | CardType::Hardware | CardType::Resource));
+    let events = runner_cards(state, registry, life, &|kind| *kind == CardType::Event);
+    let (first_event, each_event) = super::identities::currents_on_a_runner_event(&new_turn, registry);
     let score = super::identities::currents_on_a_corp_score(&new_turn, registry);
-    worth(run) * life + worth(access) + worth(first_install) * installs.min(life) + worth(each_install) * installs
-        + worth(score) * corp_scores(state, registry, life)
+    let mut sum = worth(run) * life
+        + worth(access)
+        + worth(first_install) * installs.min(life)
+        + worth(each_install) * installs
+        + worth(first_event) * events.min(life)
+        + worth(each_event) * events
+        + worth(score) * corp_scores(state, registry, life);
+    // The Runner's currents: what they print about a steal, on the steals
+    // the Runner is expected to make while one lasts (Another Day, Another
+    // Paycheck).
+    if runner {
+        sum += worth(super::identities::runner_currents_on_a_steal(&new_turn, registry)) * life / RUNNER_TURNS_A_STEAL;
+        // A boost that lasts the run (System Seizure): the pumps it saves
+        // on a run a turn, the Runner's credits to come.
+        let kept = boosts_kept(state, registry);
+        if kept > 0.0 {
+            sum += kept * life * match side {
+                Side::Runner => w.future_credit_weight,
+                Side::Corp => -w.opponent_credit_weight,
+            };
+        }
+    }
+    // An identity a current blanks: what it would have printed about each
+    // of the Runner's turns while the current lasts, and the steals in
+    // them, taken from its owner (Employee Strike, Cerebral Static). Read on
+    // the table without the currents, where it speaks.
+    if blanks != [false, false] {
+        let bare = without_currents(&new_turn, registry);
+        for (blank, owner) in blanks.into_iter().zip([Side::Corp, Side::Runner]) {
+            if blank {
+                let (run, steal) = super::identities::identity_on_a_runner_turn(&bare, registry, owner);
+                // Its own credits a turn (NBN: Making News'
+                // 2[recurring-credit]), refilled on each turn it is blank.
+                let identity = match owner {
+                    Side::Corp => state.corp.identity.as_ref(),
+                    Side::Runner => state.runner.identity.as_ref(),
+                };
+                let own = identity.and_then(|id| registry.get(id)).and_then(|def| def.recurring_credits).and_then(RecurringCredits::printed).unwrap_or(0) as i32;
+                let own = match owner {
+                    Side::Corp => super::identities::Pays { corp_credits: own, ..Default::default() },
+                    Side::Runner => super::identities::Pays { runner_credits: own, ..Default::default() },
+                };
+                sum -= (worth(run) + worth(own)) * life + worth(steal) * life / RUNNER_TURNS_A_STEAL;
+            }
+        }
+    }
+    sum
+}
+
+/// What a Runner current that makes an icebreaker's boosts last the run
+/// saves on one run (System Seizure's "the first time each turn you would
+/// increase the strength of an icebreaker, for the remainder of the run
+/// that icebreaker gains 'Abilities that increase this program's strength
+/// last for the remainder of the run'"), or 0 with no such current in
+/// play: on the server where it saves most, the pumps one icebreaker pays
+/// for the rezzed pieces it can break there less the one it keeps — a
+/// boost that lasts is paid once, to the strongest. Read off the trigger's
+/// effect (`Effect::BoostsLastTheRun`), never the card, and a run a turn
+/// on the server it would make the most difference to, since the Runner
+/// chooses where to run and a run through one piece saves nothing.
+fn boosts_kept(state: &GameState, registry: &CardRegistry) -> f64 {
+    use netrunner_core::rules::InstallSlot;
+    let keeps = |def: &CardDefinition| def.triggers.iter().flat_map(|trigger| &trigger.effects).any(|effect| matches!(effect, Effect::BoostsLastTheRun));
+    if !state.runner.in_play.iter().any(|played| definition(registry, &played.card).is_some_and(keeps)) {
+        return 0.0;
+    }
+    let mut servers: Vec<ServerId> = state.corp.installed.iter().filter(|card| card.slot == InstallSlot::Ice && card.rezzed).map(|card| card.server).collect();
+    servers.sort_by_key(|server| format!("{server:?}"));
+    servers.dedup();
+    let mut best = 0u32;
+    for server in servers {
+        let ice: Vec<netrunner_core::rules::RunIce> = state
+            .corp
+            .installed
+            .iter()
+            .filter(|card| card.server == server && card.slot == InstallSlot::Ice && card.rezzed)
+            .filter_map(|card| super::read::as_first_met(card, registry.get(&card.card)?))
+            .collect();
+        for card in &state.runner.rig {
+            let pumps: Vec<(u32, bool)> = ice
+                .iter()
+                .filter(|piece| super::read::break_cost(state, card, piece, registry, 0).is_some())
+                .filter_map(|piece| super::read::pump_cost(state, card, piece, registry))
+                .collect();
+            // A breaker whose pump already lasts the run (Gordian Blade)
+            // keeps it with or without the current.
+            if pumps.iter().any(|(_, lasts)| *lasts) {
+                continue;
+            }
+            let pumps: Vec<u32> = pumps.into_iter().map(|(credits, _)| credits).collect();
+            let saved = pumps.iter().sum::<u32>() - pumps.iter().copied().max().unwrap_or(0);
+            best = best.max(saved);
+        }
+    }
+    f64::from(best)
+}
+
+/// Which identities — the Corp's, then the Runner's — have their
+/// abilities on the table without the currents and lose them to one.
+fn blanked_identities(state: &GameState, registry: &CardRegistry) -> [bool; 2] {
+    if state.corp.play_area.is_empty() && state.runner.in_play.is_empty() {
+        return [false, false];
+    }
+    let blanked = |side: Side| {
+        !netrunner_core::rules::identity_has_abilities(state, registry, side)
+            && netrunner_core::rules::identity_has_abilities(&without_currents(state, registry), registry, side)
+    };
+    [blanked(Side::Corp), blanked(Side::Runner)]
 }
 
 /// The scores the Corp is expected to make while a current lasts: an
@@ -335,15 +583,23 @@ fn corp_scores(state: &GameState, registry: &CardRegistry, life: f64) -> f64 {
     (agendas as f64).min(life)
 }
 
+/// The cards of the types `kind` admits that the Runner is expected to
+/// install or play over `life` turns: the ones in its grip, and their share
+/// of its stack at `DRAWS_A_TURN`.
+fn runner_cards(state: &GameState, registry: &CardRegistry, life: f64, kind: &dyn Fn(&CardType) -> bool) -> f64 {
+    let admitted = |id: &CardId| registry.get(id).is_some_and(|def| kind(&def.card_type));
+    let held = state.runner.grip.iter().filter(|id| admitted(id)).count() as f64;
+    let stack = &state.runner.stack;
+    let share = if stack.is_empty() { 0.0 } else { stack.iter().filter(|id| admitted(id)).count() as f64 / stack.len() as f64 };
+    held + share * DRAWS_A_TURN * life
+}
+
 /// The installs the Runner is expected to make over `life` turns: the
 /// cards in its grip that are installed rather than played, and the share
 /// of them in its stack at `DRAWS_A_TURN`.
+#[cfg(test)]
 fn runner_installs(state: &GameState, registry: &CardRegistry, life: f64) -> f64 {
-    let installed = |id: &CardId| registry.get(id).is_some_and(|def| matches!(def.card_type, CardType::Program | CardType::Hardware | CardType::Resource));
-    let held = state.runner.grip.iter().filter(|id| installed(id)).count() as f64;
-    let stack = &state.runner.stack;
-    let share = if stack.is_empty() { 0.0 } else { stack.iter().filter(|id| installed(id)).count() as f64 / stack.len() as f64 };
-    held + share * DRAWS_A_TURN * life
+    runner_cards(state, registry, life, &|kind| matches!(kind, CardType::Program | CardType::Hardware | CardType::Resource))
 }
 
 #[cfg(test)]
@@ -617,5 +873,187 @@ mod tests {
         state.runner.grip.clear();
         state.runner.stack.clear();
         assert_eq!(value(&state, &pool, Side::Runner, &w, 9), 0.0, "nothing to install, nothing heard");
+    }
+
+    /// Corporate Scandal: "the Corp is considered to have 1 additional bad
+    /// publicity" — a credit to the Runner for each run, a run a turn.
+    #[test]
+    fn a_considered_bad_publicity_is_a_credit_a_run() {
+        let pool = pool();
+        let mut state = GameState::new(0);
+        runner_current(&mut state, "corporate_scandal");
+        assert_eq!(toll(&state, &pool, 9), Some(Toll { runner_credits: -f64::from(CURRENT_LIFE), ..Toll::default() }));
+        let w = guide();
+        assert!(value(&state, &pool, Side::Runner, &w, 9) > 0.0);
+        assert!(value(&state, &pool, Side::Corp, &w, 9) < 0.0);
+    }
+
+    /// Itinerant Protesters: "the Corp gets −1 maximum hand size for each
+    /// bad publicity they have" — nothing on a Corp with none, a point of
+    /// hand size for each it has, read at the core damage's weight.
+    #[test]
+    fn the_corps_hand_size_is_read_as_the_runners_is() {
+        let pool = pool();
+        let w = guide();
+        let mut state = GameState::new(0);
+        runner_current(&mut state, "itinerant_protesters");
+        assert_eq!(toll(&state, &pool, 9), Some(Toll::default()));
+        state.corp.bad_publicity = 2;
+        assert_eq!(toll(&state, &pool, 9), Some(Toll { corp_hand_size: 2.0, ..Toll::default() }));
+        assert!((value(&state, &pool, Side::Runner, &w, 9) - 2.0 * w.core_damage_weight).abs() < 1e-9);
+        assert!((value(&state, &pool, Side::Corp, &w, 9) + 2.0 * w.core_damage_weight).abs() < 1e-9);
+    }
+
+    /// Traffic Jam and Hacktivist Meeting are read on the cards the Corp
+    /// holds too, each asked as if it were installed: an agenda whose copy
+    /// is scored needs one more advancement, an asset costs a card to rez,
+    /// and an operation is neither.
+    #[test]
+    fn a_held_corp_card_is_asked_as_an_install_to_come() {
+        use netrunner_core::rules::ScoredAgenda;
+        let pool = pool();
+        let mut state = GameState::new(0);
+        runner_current(&mut state, "traffic_jam");
+        state.corp.hq = vec![id("hostile_takeover"), id("hedge_fund")];
+        assert_eq!(toll(&state, &pool, 9), Some(Toll::default()), "no copy scored");
+        state.corp.scored_agendas = vec![ScoredAgenda { card: id("hostile_takeover"), install_id: InstallId(7), agenda_counters: 0, scored_on_turn: 0, installed_on_scoring_turn: false, advanced_on_scoring_turn: false, as_agenda: None }];
+        assert_eq!(toll(&state, &pool, 9), Some(Toll { corp_credits: 1.0, corp_clicks: 1.0, ..Toll::default() }), "the Corp's own chair reads it: nothing is installed yet");
+
+        let mut state = GameState::new(0);
+        runner_current(&mut state, "hacktivist_meeting");
+        state.corp.hq = vec![id("pad_campaign"), id("hedge_fund"), id("ice_wall")];
+        assert_eq!(toll(&state, &pool, 9), Some(Toll { corp_cards: 1.0, ..Toll::default() }));
+    }
+
+    /// Rolling Brownout: "the first time the Runner plays an event each
+    /// turn, gain 1[credit]" — a credit on each turn the Runner is expected
+    /// to play one.
+    #[test]
+    fn a_runner_event_is_heard_as_often_as_the_runner_plays_one() {
+        let pool = pool();
+        let w = guide();
+        let mut state = GameState::new(0);
+        corp_current(&mut state, "rolling_brownout");
+        let quiet = value(&state, &pool, Side::Corp, &w, 9);
+        state.runner.grip = vec![id("corroder")];
+        state.runner.stack = vec![id("corroder")];
+        assert!((value(&state, &pool, Side::Corp, &w, 9) - quiet).abs() < 1e-9, "no event to play, nothing heard");
+        state.runner.grip = vec![id("sure_gamble"), id("sure_gamble")];
+        let heard = value(&state, &pool, Side::Corp, &w, 9) - quiet;
+        // Two events held: two turns of the first event, a credit each at
+        // the rate of a credit to come, beside the toll's credit more on
+        // each event's play cost.
+        assert!((heard - 2.0 * w.future_credit_weight - 2.0 * w.opponent_credit_weight).abs() < 1e-9, "{heard}");
+    }
+
+    /// Another Day, Another Paycheck: "whenever you steal an agenda, force
+    /// the Corp to Trace[0]. If unsuccessful, the Runner gains credits equal
+    /// to the number of agenda points in both players' score areas" — read
+    /// at the Corp's opening spend of nothing, on the steals to come.
+    #[test]
+    fn a_runner_current_is_heard_at_the_steals_to_come() {
+        use crate::eval::identities::{runner_currents_on_a_steal, Pays};
+        use netrunner_core::rules::AgendaPoints;
+        let pool = pool();
+        let w = guide();
+        let mut state = GameState::new(0);
+        runner_current(&mut state, "another_day_another_paycheck");
+        state.corp.resources.agenda_points = AgendaPoints(2);
+        state.runner.resources.agenda_points = AgendaPoints(3);
+        assert_eq!(runner_currents_on_a_steal(&state, &pool), Pays { runner_credits: 5, ..Pays::default() });
+        let worth = value(&state, &pool, Side::Runner, &w, 9);
+        assert!((worth - 5.0 * w.future_credit_weight * f64::from(CURRENT_LIFE) / RUNNER_TURNS_A_STEAL).abs() < 1e-9, "{worth}");
+    }
+
+    /// Cerebral Static and Employee Strike blank an identity: what it
+    /// prints about a Runner turn's run and steal is taken from its owner
+    /// while the current lasts, and a blanked identity is heard at no
+    /// moment.
+    #[test]
+    fn a_blanked_identity_is_what_it_would_have_printed() {
+        use crate::eval::identities::{identity_on_a_runner_turn, Pays};
+        let pool = pool();
+        let w = guide();
+        let mut state = GameState::new(0);
+        state.runner.identity = Some(id("gabriel_santiago_consummate_professional"));
+        assert_eq!(identity_on_a_runner_turn(&state, &pool, Side::Runner).0, Pays { runner_credits: 2, ..Pays::default() }, "his first successful run on HQ");
+        corp_current(&mut state, "cerebral_static");
+        assert_eq!(identity_on_a_runner_turn(&state, &pool, Side::Runner), (Pays::default(), Pays::default()), "blanked, he prints nothing");
+        let worth = value(&state, &pool, Side::Corp, &w, 9);
+        assert!((worth - 2.0 * w.opponent_credit_weight * f64::from(CURRENT_LIFE)).abs() < 1e-9, "{worth}");
+        assert!(value(&state, &pool, Side::Runner, &w, 9) < 0.0);
+
+        let mut state = GameState::new(0);
+        state.corp.identity = Some(id("jinteki_personal_evolution"));
+        assert_eq!(identity_on_a_runner_turn(&state, &pool, Side::Corp).1, Pays { damage: 1, ..Pays::default() }, "net damage on a steal");
+        runner_current(&mut state, "employee_strike");
+        assert!(value(&state, &pool, Side::Runner, &w, 9) > 0.0);
+        assert!(value(&state, &pool, Side::Corp, &w, 9) < 0.0);
+    }
+
+    /// Defective Brainchips: "the first time each turn the Runner would
+    /// suffer core damage, increase that damage by 1" — a point for each
+    /// card the Corp has that does core damage, no more than one a turn.
+    #[test]
+    fn a_damage_the_current_adds_is_read_on_the_cards_that_do_it() {
+        let pool = pool();
+        let w = guide();
+        let mut state = GameState::new(0);
+        corp_current(&mut state, "defective_brainchips");
+        state.corp.hq = vec![id("hedge_fund")];
+        assert_eq!(toll(&state, &pool, 9), Some(Toll::default()), "nothing that does core damage");
+        state.corp.hq = vec![id("janus_1_0"), id("hedge_fund")];
+        state.corp.installed = vec![InstalledCard { card: id("heimdall_1_0"), install_id: InstallId(1), server: ServerId::Hq, slot: InstallSlot::Ice, ..Default::default() }];
+        assert_eq!(toll(&state, &pool, 9), Some(Toll { runner_core_damage: 2.0, ..Toll::default() }));
+        assert!((value(&state, &pool, Side::Corp, &w, 9) - 2.0 * w.core_damage_weight).abs() < 1e-9);
+        assert_eq!(toll(&state, &pool, 1).expect("priced").runner_core_damage, 1.0, "no more than the turns it lasts");
+    }
+
+    /// System Seizure: a boost that lasts the run is paid once, to the
+    /// strongest piece an icebreaker meets on a server, so the pumps it
+    /// saves are the rest — Corroder against Wall of Static (one pump) and
+    /// Bastion (two) saves the one.
+    #[test]
+    fn a_boost_that_lasts_the_run_saves_the_pumps_after_the_strongest() {
+        use netrunner_core::rules::InstalledRunnerCard;
+        let pool = pool();
+        let w = guide();
+        let mut state = GameState::new(0);
+        state.runner.rig = vec![InstalledRunnerCard { card: id("corroder"), install_id: InstallId(50), base_strength: 2, ..Default::default() }];
+        let ice = |n: u32, card: &str| InstalledCard { card: id(card), install_id: InstallId(n), server: ServerId::Remote(0), slot: InstallSlot::Ice, rezzed: true, ..Default::default() };
+        state.corp.installed = vec![ice(1, "wall_of_static"), ice(2, "bastion")];
+        assert_eq!(boosts_kept(&state, &pool), 0.0, "no current in play");
+        runner_current(&mut state, "system_seizure");
+        assert_eq!(boosts_kept(&state, &pool), 1.0);
+        let worth = value(&state, &pool, Side::Runner, &w, 9);
+        assert!((worth - f64::from(CURRENT_LIFE) * w.future_credit_weight).abs() < 1e-9, "{worth}");
+        state.runner.rig = vec![InstalledRunnerCard { card: id("gordian_blade"), install_id: InstallId(50), base_strength: 2, ..Default::default() }];
+        state.corp.installed = vec![ice(1, "tollbooth"), ice(2, "tollbooth")];
+        assert_eq!(boosts_kept(&state, &pool), 0.0, "Gordian Blade's pump lasts the run already");
+        state.runner.rig = vec![InstalledRunnerCard { card: id("corroder"), install_id: InstallId(50), base_strength: 2, ..Default::default() }];
+        state.corp.installed = vec![ice(1, "wall_of_static")];
+        assert_eq!(boosts_kept(&state, &pool), 0.0, "one piece, nothing kept for the next");
+    }
+
+    /// A blanked identity's prices and its own credits are what it would
+    /// have given: Kate "Mac" McCaffrey's discount on a held program under
+    /// Cerebral Static, NBN: Making News' 2[recurring-credit] under
+    /// Employee Strike.
+    #[test]
+    fn a_blanked_identitys_prices_and_credits_are_taken_too() {
+        let pool = pool();
+        let w = guide();
+        let mut state = GameState::new(0);
+        state.runner.identity = Some(id("kate_mac_mccaffrey_digital_tinker"));
+        state.runner.grip = vec![id("corroder")];
+        corp_current(&mut state, "cerebral_static");
+        let toll = toll(&state, &pool, 9).expect("priced");
+        assert_eq!((toll.runner_credits, toll.runner_held_installs), (1.0, 1.0), "{toll:?}");
+
+        let mut state = GameState::new(0);
+        state.corp.identity = Some(id("nbn_making_news"));
+        runner_current(&mut state, "employee_strike");
+        let worth = value(&state, &pool, Side::Runner, &w, 9);
+        assert!((worth - 2.0 * w.opponent_credit_weight * f64::from(CURRENT_LIFE)).abs() < 1e-9, "{worth}");
     }
 }
