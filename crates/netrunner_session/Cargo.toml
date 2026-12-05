@@ -17,3 +17,6 @@ thiserror = { workspace = true }
 # on this crate gets the same agents downstream, without adding a direct
 # `ort` dependency here.
 onnx = ["netrunner_bots/onnx"]
+
+[lints]
+workspace = true

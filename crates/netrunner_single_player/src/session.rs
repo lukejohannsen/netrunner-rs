@@ -54,7 +54,7 @@ impl SinglePlayerSession {
         (state, history)
     }
 
-    /// [`run`], plus the `SessionStep` the match ended on — `Ended` with
+    /// [`run`](Self::run), plus the `SessionStep` the match ended on — `Ended` with
     /// its winner and reason, or the `Stalled` reason the session
     /// characterized. `run` discards it because its callers read the phase
     /// off the final state; the rules-coverage report needs the reason

@@ -60,3 +60,6 @@ onnx = ["netrunner_client/onnx"]
 # Development only: links Bevy as a shared library so an edit rebuilds in
 # seconds rather than minutes. Never for a release build.
 dynamic_linking = ["bevy/dynamic_linking"]
+
+[lints]
+workspace = true

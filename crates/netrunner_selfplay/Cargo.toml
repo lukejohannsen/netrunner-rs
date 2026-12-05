@@ -18,3 +18,6 @@ rand = "0.9"
 
 [features]
 onnx = ["netrunner_bots/onnx"]
+
+[lints]
+workspace = true

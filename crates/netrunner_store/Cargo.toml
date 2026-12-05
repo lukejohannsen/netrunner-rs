@@ -21,3 +21,6 @@ postgres = ["sqlx/postgres", "sqlx/tls-rustls"]
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]
+workspace = true
