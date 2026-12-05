@@ -118,6 +118,9 @@ pub enum AttachedEvent {
     /// One of those refused, with the server's reason — or, for
     /// `register`, this end's: no key to sign with.
     TournamentRefused(String),
+    /// The answer to `read_lists`: the opponent's two lists before a
+    /// cut game.
+    Lists(crate::tournament::OpponentLists),
     /// The answer to `list_events` (Phase 4 §11).
     Events { events: Vec<EventInfo>, operator: bool },
     /// An event as it now stands for this key: after `hold_event`,
@@ -282,6 +285,24 @@ impl Attached {
         self.send(ClientMessage::OfferDraw { tournament });
     }
 
+    /// The organizer ends the Swiss and begins the cut: the top `size`,
+    /// in a bracket of `elimination`'s kind (Phase 4 §7 stage 6d).
+    pub fn begin_cut(&self, tournament: String, size: u32, elimination: netrunner_protocol::swiss::cut::Elimination) {
+        self.send(ClientMessage::BeginCut { tournament, size, elimination });
+    }
+
+    /// The side the higher seed plays in cut game `game`: the higher
+    /// seed's own pick, or the organizer's for them.
+    pub fn pick_side(&self, tournament: String, game: usize, role: netrunner_protocol::swiss::Role) {
+        self.send(ClientMessage::PickSide { tournament, game, role });
+    }
+
+    /// Read the opponent's lists before this key's cut game. Answered
+    /// with `AttachedEvent::Lists` or `TournamentRefused`.
+    pub fn read_lists(&self, tournament: String) {
+        self.send(ClientMessage::ReadLists { tournament });
+    }
+
     /// Every event the server holds (Phase 4 §11). Answered with
     /// `AttachedEvent::Events`.
     pub fn list_events(&self) {
@@ -439,6 +460,7 @@ impl Connecting {
             | AttachedEvent::Tournaments(_)
             | AttachedEvent::Tournament(_)
             | AttachedEvent::TournamentRefused(_)
+            | AttachedEvent::Lists(_)
             | AttachedEvent::Events { .. }
             | AttachedEvent::Event(_)
             | AttachedEvent::EventRefused(_)
@@ -687,6 +709,7 @@ async fn drive(
                 Event::Tournaments(tournaments) => AttachedEvent::Tournaments(tournaments),
                 Event::Tournament(tournament) => AttachedEvent::Tournament(tournament),
                 Event::TournamentRefused(reason) => AttachedEvent::TournamentRefused(reason),
+                Event::Lists(lists) => AttachedEvent::Lists(lists),
                 Event::Events { events, operator } => AttachedEvent::Events { events, operator },
                 Event::Event(event) => AttachedEvent::Event(event),
                 Event::EventRefused(reason) => AttachedEvent::EventRefused(reason),

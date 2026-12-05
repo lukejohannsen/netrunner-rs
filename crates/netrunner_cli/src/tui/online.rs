@@ -61,7 +61,8 @@ use ratatui::Frame;
 use netrunner_core::cards::CardRegistry;
 use netrunner_core::format::NsgFormat;
 use netrunner_core::rules::Side;
-use netrunner_server::protocol::swiss::Outcome as TableOutcome;
+use netrunner_server::protocol::swiss::cut::{Elimination, Status as CutStatus};
+use netrunner_server::protocol::swiss::{Outcome as TableOutcome, Role as TableRole};
 use netrunner_server::protocol::{Chair, LadderRow, Level, LobbyInfo, Opponent, Profile, TournamentInfo, TournamentState};
 use netrunner_server::serve::{ServeOptions, Server};
 use netrunner_server::MatchSummary;
@@ -527,6 +528,11 @@ struct TournamentPage {
     corp_deck: usize,
     runner_deck: usize,
     cursor: usize,
+    /// The opponent's lists, read before a cut game, and how far the
+    /// reader has scrolled: up over the page until a key puts them down,
+    /// and gone when the seat is taken, as lists are handed back at a
+    /// table when the game begins (Organized Play Policies 1.1.8).
+    lists: Option<(tournament::OpponentLists, u16)>,
 }
 
 /// A row of a tournament's page.
@@ -550,6 +556,13 @@ enum TournamentRow {
     BeginRound,
     Finish,
     Record(usize, TableOutcome),
+    /// The organizer's: end the Swiss and cut to the top so many.
+    BeginCut(u32, Elimination),
+    /// The side the higher seed plays in a cut game: theirs to pick, or
+    /// the organizer's for them.
+    Pick(usize, TableRole),
+    /// Read the opponent's lists before a cut game.
+    ReadLists,
     Refresh,
 }
 
@@ -588,10 +601,41 @@ impl TournamentPage {
                 if let Some(current) = info.current_round().filter(|_| organizer) {
                     if current.complete() {
                         rows.extend([TournamentRow::BeginRound, TournamentRow::Finish]);
+                        rows.extend(tournament::cuts_on_offer(info).into_iter().map(|(size, elimination)| TournamentRow::BeginCut(size, elimination)));
                     }
                     for (index, table) in current.tables.iter().enumerate() {
                         if table.result.is_none() {
                             rows.extend([TableOutcome::CorpWon, TableOutcome::RunnerWon, TableOutcome::Tie].map(|outcome| TournamentRow::Record(index, outcome)));
+                        }
+                    }
+                }
+            }
+            // The cut: the player's game — its lists, its side where the
+            // pick is theirs, its seat once the sides are settled — and
+            // for the organizer every open game's pick or result.
+            TournamentState::Cut => {
+                let pick = tournament::my_pick(info, key);
+                if tournament::may_read_lists(info, key) {
+                    rows.push(TournamentRow::ReadLists);
+                }
+                if let Some(game) = pick {
+                    rows.extend([TableRole::Corp, TableRole::Runner].map(|role| TournamentRow::Pick(game, role)));
+                }
+                if tournament::may_sit_in_cut(info, key) {
+                    rows.push(if seeking { TournamentRow::StandUp } else { TournamentRow::Sit });
+                }
+                if tournament::may_drop(info, key) {
+                    rows.push(TournamentRow::Drop);
+                }
+                if organizer {
+                    if tournament::cut_is_complete(info) {
+                        rows.push(TournamentRow::Finish);
+                    }
+                    for (game, status) in tournament::organizer_games(info) {
+                        match status {
+                            CutStatus::Pick if pick != Some(game) => rows.extend([TableRole::Corp, TableRole::Runner].map(|role| TournamentRow::Pick(game, role))),
+                            CutStatus::Ready => rows.extend([TableOutcome::CorpWon, TableOutcome::RunnerWon, TableOutcome::Tie].map(|outcome| TournamentRow::Record(game, outcome))),
+                            _ => {}
                         }
                     }
                 }
@@ -1000,6 +1044,15 @@ impl OnlineScreen {
                 AttachedEvent::Tournaments(tournaments) => self.tournaments_listed(tournaments),
                 AttachedEvent::Tournament(info) => self.tournament_answered(info),
                 AttachedEvent::TournamentRefused(reason) => self.notice = Some(reason),
+                // The opponent's lists go up over the tournament's page
+                // they were asked from.
+                AttachedEvent::Lists(lists) => {
+                    if let Mode::Tournament { tournament, .. } = &mut self.mode
+                        && tournament.info.id == lists.tournament
+                    {
+                        tournament.lists = Some((lists, 0));
+                    }
+                }
                 // The terminal's event pages are Phase 4 §11's stage 2:
                 // today it climbs one from `--event`, and an answer
                 // pushed to the menu is a notice.
@@ -1140,7 +1193,7 @@ impl OnlineScreen {
                 list.put(&info);
                 let decks = self.deck_choices(info.format);
                 let (corp_deck, runner_deck) = (self.preferred_index(&decks, Side::Corp), self.preferred_index(&decks, Side::Runner));
-                self.mode = Mode::Tournament { page, list, tournament: Box::new(TournamentPage { info, decks, corp_deck, runner_deck, cursor: 0 }) };
+                self.mode = Mode::Tournament { page, list, tournament: Box::new(TournamentPage { info, decks, corp_deck, runner_deck, cursor: 0, lists: None }) };
             }
             Mode::Tournament { page, mut list, mut tournament } => {
                 list.put(&info);
@@ -1777,7 +1830,7 @@ impl OnlineScreen {
                     let info = list.list[index].clone();
                     let decks = self.deck_choices(info.format);
                     let (corp_deck, runner_deck) = (self.preferred_index(&decks, Side::Corp), self.preferred_index(&decks, Side::Runner));
-                    self.mode = Mode::Tournament { page, list, tournament: Box::new(TournamentPage { info, decks, corp_deck, runner_deck, cursor: 0 }) };
+                    self.mode = Mode::Tournament { page, list, tournament: Box::new(TournamentPage { info, decks, corp_deck, runner_deck, cursor: 0, lists: None }) };
                     return;
                 }
                 TournamentsRow::Refresh => attached.list_tournaments(),
@@ -1798,6 +1851,19 @@ impl OnlineScreen {
 
     /// A key on a tournament's page.
     fn tournament_key(&mut self, page: ServerPage, list: TournamentsPage, mut tournament: Box<TournamentPage>, key: KeyCode) {
+        // The lists are up: the keys read them, and any other puts
+        // them down.
+        if let Some((_, scroll)) = &mut tournament.lists {
+            match key {
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *scroll += 1,
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(10),
+                KeyCode::PageDown => *scroll += 10,
+                _ => tournament.lists = None,
+            }
+            self.mode = Mode::Tournament { page, list, tournament };
+            return;
+        }
         let rows = tournament.rows(page.key.as_ref(), page.seeking.is_some());
         let len = rows.len();
         tournament.cursor = tournament.cursor.min(len - 1);
@@ -1840,6 +1906,9 @@ impl OnlineScreen {
                 TournamentRow::BeginRound => attached.begin_round(tournament.info.id.clone()),
                 TournamentRow::Finish => attached.finish_tournament(tournament.info.id.clone()),
                 TournamentRow::Record(table, outcome) => attached.record_result(tournament.info.id.clone(), table, outcome),
+                TournamentRow::BeginCut(size, elimination) => attached.begin_cut(tournament.info.id.clone(), size, elimination),
+                TournamentRow::Pick(game, role) => attached.pick_side(tournament.info.id.clone(), game, role),
+                TournamentRow::ReadLists => attached.read_lists(tournament.info.id.clone()),
                 TournamentRow::Refresh => attached.list_tournaments(),
             },
             _ => {}
@@ -1992,6 +2061,10 @@ impl OnlineScreen {
                 };
                 draw_list(frame, body, title, items, Some(list.cursor.min(list.rows().len() - 1)));
                 "Up/Down choose · Enter opens or holds · r lists again · Esc back"
+            }
+            Mode::Tournament { tournament, .. } if tournament.lists.is_some() => {
+                self.draw_lists(frame, body, tournament);
+                "Up/Down and Page Up/Down read · any other key puts the lists down"
             }
             Mode::Tournament { page, tournament, .. } => {
                 self.draw_tournament(frame, body, page, tournament);
@@ -2285,6 +2358,16 @@ impl OnlineScreen {
     /// where this key stands in it, its entrants, and under them the rows
     /// — the two decks to lock in and Register, Withdraw for an entrant,
     /// and the list read again.
+    /// The opponent's lists, over the tournament's page: whose they are,
+    /// whether they hold to the commitment, and each deck as a decklist.
+    fn draw_lists(&self, frame: &mut Frame, area: Rect, tournament: &TournamentPage) {
+        let Some((lists, scroll)) = &tournament.lists else { return };
+        let book = netrunner_client::deck_builder::CardBook::new(&self.registry, &[]);
+        let lines: Vec<Line> = lists.lines(&tournament.info, book).into_iter().map(Line::from).collect();
+        let scroll = (*scroll).min(lines.len().saturating_sub(1) as u16);
+        frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)).wrap(Wrap { trim: false }).block(Block::default().borders(Borders::ALL).title("Your opponent's lists")), area);
+    }
+
     fn draw_tournament(&self, frame: &mut Frame, area: Rect, page: &ServerPage, tournament: &TournamentPage) {
         let info = &tournament.info;
         let bold = |text: String| Line::from(Span::styled(text, Style::default().add_modifier(Modifier::BOLD)));
@@ -2304,7 +2387,7 @@ impl OnlineScreen {
         if let Some(line) = tournament::clock_line(info, unix_now()) {
             head.push(Line::from(Span::styled(line, Style::default().fg(Color::Yellow))));
         }
-        if page.seeking.is_some() && matches!(info.state, TournamentState::Playing { .. }) {
+        if page.seeking.is_some() && matches!(info.state, TournamentState::Playing { .. } | TournamentState::Cut) {
             head.push(Line::from(Span::styled("Seated — waiting for your opponent to sit…", Style::default().fg(Color::Yellow))));
         }
         head.push(Line::from(""));
@@ -2313,8 +2396,15 @@ impl OnlineScreen {
                 head.push(bold(if info.entrants.is_empty() { "Nobody has entered yet.".to_string() } else { format!("Entered ({}):", info.entrants.len()) }));
                 head.extend(info.entrants.iter().map(|entrant| Line::from(format!("  {}", tournament::entrant_line(entrant)))));
             }
-            TournamentState::Playing { .. } | TournamentState::Finished | TournamentState::Cancelled => {
-                head.push(bold(format!("{}:", tournament::standings_heading(info.state))));
+            TournamentState::Playing { .. } | TournamentState::Cut | TournamentState::Finished | TournamentState::Cancelled => {
+                // The bracket leads once there is one: it is what is
+                // being played, and the standings are how it was seeded.
+                if let Some(heading) = tournament::cut_heading(info) {
+                    head.push(bold(format!("{heading}:")));
+                    head.extend(tournament::cut_lines(info).into_iter().map(|line| Line::from(format!("  {line}"))));
+                    head.push(Line::from(""));
+                }
+                head.push(bold(format!("{}:", tournament::standings_heading(info))));
                 head.extend(info.standings().iter().enumerate().map(|(index, standing)| Line::from(format!("  {}", tournament::standing_row(info, index + 1, standing)))));
                 if let Some(line) = tournament::seeds_line(info) {
                     head.push(Line::from(line));
@@ -2351,8 +2441,15 @@ impl OnlineScreen {
                 TournamentRow::Drop => "[ Drop from the tournament — your results stand ]".to_string(),
                 TournamentRow::BeginRound => format!("[ Begin round {next_round} ]"),
                 TournamentRow::Finish => "[ End the tournament — the standings are final ]".to_string(),
+                TournamentRow::BeginCut(size, elimination) => format!("[ {} ]", tournament::cut_offer_label(size, elimination)),
+                TournamentRow::Pick(game, role) => match tournament::my_pick(info, page.key.as_ref()) {
+                    Some(mine) if mine == game => format!("[ Play the {role:?} in game {} ]", game + 1),
+                    _ => format!("Pick for game {}: the higher seed plays the {role:?}", game + 1),
+                },
+                TournamentRow::ReadLists => "[ Read your opponent's lists ]".to_string(),
                 TournamentRow::Record(table, outcome) => format!(
-                    "Record table {}: {}",
+                    "Record {} {}: {}",
+                    if info.state == TournamentState::Cut { "game" } else { "table" },
                     table + 1,
                     match outcome {
                         TableOutcome::CorpWon => "the Corp won",
@@ -2367,6 +2464,7 @@ impl OnlineScreen {
         let title = match info.state {
             TournamentState::Registering => "Your entry",
             TournamentState::Playing { .. } => "This round",
+            TournamentState::Cut => "The cut",
             TournamentState::Finished => "Over",
             TournamentState::Cancelled => "Called off",
         };
@@ -3196,6 +3294,134 @@ mod tests {
             Mode::Server(page) | Mode::Tournaments { page, .. } | Mode::Tournament { page, .. } | Mode::MakeTournament { page, .. } => Some(page),
             _ => None,
         }
+    }
+
+    /// The cut from the pages (Phase 4 §7 stage 6d): with the round
+    /// recorded the organizer is offered the cuts four players fill, and
+    /// the top four are drawn as a bracket; the first seed is told the
+    /// side is theirs, reads the fourth's lists — both decks, held to
+    /// the commitment — puts them down and picks, after which both of
+    /// that game are offered their seat; the organizer picks for the
+    /// other game and records it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_cut_is_begun_read_and_picked_from_the_pages() {
+        use ratatui::backend::TestBackend;
+        let data = std::env::temp_dir().join(format!("netrunner_online_cut_daemon_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let options = ServeOptions { seed: Some(1), data_dir: Some(data.clone()), ..ServeOptions::default() };
+        let server = Server::bind("127.0.0.1:0", options).await.expect("an ephemeral port binds");
+        let address = format!("ws://{}", server.local_addr().unwrap());
+        tokio::spawn(server.run());
+        let drawn = |screen: &OnlineScreen| {
+            let mut terminal = ratatui::Terminal::new(TestBackend::new(150, 60)).unwrap();
+            terminal.draw(|frame| screen.draw(frame, frame.area())).unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..buffer.area.height).map(|y| (0..buffer.area.width).map(|x| buffer[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>().join("\n")
+        };
+        fn info_of(screen: &OnlineScreen) -> Option<TournamentInfo> {
+            match &screen.mode {
+                Mode::Tournament { tournament, .. } => Some(tournament.info.clone()),
+                _ => None,
+            }
+        }
+        fn rows_of(screen: &OnlineScreen) -> Vec<TournamentRow> {
+            match &screen.mode {
+                Mode::Tournament { tournament, page, .. } => tournament.rows(page.key.as_ref(), page.seeking.is_some()),
+                _ => Vec::new(),
+            }
+        }
+        fn act(screen: &mut OnlineScreen, row: TournamentRow) {
+            let Mode::Tournament { tournament, page, .. } = &mut screen.mode else { panic!("the tournament's page") };
+            let rows = tournament.rows(page.key.as_ref(), page.seeking.is_some());
+            tournament.cursor = rows.iter().position(|r| *r == row).unwrap_or_else(|| panic!("no {row:?} among {rows:?}"));
+            screen.key(KeyCode::Enter);
+        }
+        fn key_of(screen: &OnlineScreen) -> PublicKey {
+            match &screen.mode {
+                Mode::Tournament { page, .. } => page.key.expect("a key"),
+                _ => panic!("the tournament's page"),
+            }
+        }
+
+        // Four at the tournament's page, the first holding it, all entered.
+        let mut screens = Vec::new();
+        for (index, name) in ["cut_organizer", "cut_second", "cut_third", "cut_fourth"].into_iter().enumerate() {
+            let (mut one, _) = screen(name);
+            join(&mut one, &address).await;
+            until(&mut one, "the key", |screen| server_page(screen).is_some_and(|page| page.key.is_some())).await;
+            let Mode::Server(page) = &mut one.mode else { panic!() };
+            page.rest_on(Row::Tournaments);
+            one.key(KeyCode::Enter);
+            if index == 0 {
+                until(&mut one, "the list", |screen| matches!(&screen.mode, Mode::Tournaments { list, .. } if list.listed)).await;
+                press(&mut one, &[KeyCode::Up, KeyCode::Enter, KeyCode::Enter]);
+                type_text(&mut one, "Cut");
+                press(&mut one, &[KeyCode::Enter, KeyCode::Down, KeyCode::Down, KeyCode::Enter]);
+            } else {
+                until(&mut one, "the list with one", |screen| matches!(&screen.mode, Mode::Tournaments { list, .. } if list.listed && list.list.len() == 1)).await;
+                one.key(KeyCode::Enter);
+            }
+            until(&mut one, "the tournament's page", |screen| info_of(screen).is_some()).await;
+            act(&mut one, TournamentRow::Register);
+            until(&mut one, "the entry", move |screen| info_of(screen).is_some_and(|info| info.entrants.len() == index + 1)).await;
+            screens.push(one);
+        }
+        until(&mut screens[0], "four entered", |screen| info_of(screen).is_some_and(|info| info.entrants.len() == 4)).await;
+        act(&mut screens[0], TournamentRow::BeginRound);
+        until(&mut screens[0], "round 1", |screen| info_of(screen).is_some_and(|info| info.state == TournamentState::Playing { round: 1 })).await;
+        assert!(!rows_of(&screens[0]).iter().any(|row| matches!(row, TournamentRow::BeginCut(..))), "no cut over an open table");
+        for table in 0..2 {
+            act(&mut screens[0], TournamentRow::Record(table, TableOutcome::CorpWon));
+            until(&mut screens[0], "a recorded table", move |screen| info_of(screen).is_some_and(|info| info.rounds[0].tables[table].result.is_some())).await;
+        }
+        let cuts: Vec<TournamentRow> = rows_of(&screens[0]).into_iter().filter(|row| matches!(row, TournamentRow::BeginCut(..))).collect();
+        assert_eq!(cuts, [(3, Elimination::Double), (4, Elimination::Double), (3, Elimination::Single), (4, Elimination::Single)].map(|(size, kind)| TournamentRow::BeginCut(size, kind)));
+        assert!(drawn(&screens[0]).contains("[ Cut to the top 4 · double elimination ]"));
+        act(&mut screens[0], TournamentRow::BeginCut(4, Elimination::Double));
+        for one in &mut screens {
+            until(one, "the cut", |screen| info_of(screen).is_some_and(|info| info.state == TournamentState::Cut)).await;
+        }
+        let info = info_of(&screens[0]).unwrap();
+        let seeds = info.cut.clone().unwrap().seeds;
+        let at = |key: &PublicKey, screens: &[OnlineScreen]| screens.iter().position(|screen| key_of(screen) == *key).unwrap();
+        let (first, fourth) = (at(&seeds[0], &screens), at(&seeds[3], &screens));
+        let text = drawn(&screens[first]);
+        for wanted in ["The cut · top 4 · double elimination:", "Game 1 · Upper bracket, round 1 · ", "picks a side", "Standings after the Swiss:", "the side is yours to pick as the higher seed", "[ Read your opponent's lists ]", "[ Play the Corp in game 1 ]"] {
+            assert!(text.contains(wanted), "{wanted:?} is not drawn:\n{text}");
+        }
+        let fourth_rows = rows_of(&screens[fourth]);
+        assert!(fourth_rows.contains(&TournamentRow::ReadLists) && !fourth_rows.contains(&TournamentRow::Sit));
+        assert!(fourth == 0 || !fourth_rows.iter().any(|row| matches!(row, TournamentRow::Pick(..))), "the pick is the higher seed's");
+
+        // The first seed reads the fourth's lists, and puts them down.
+        act(&mut screens[first], TournamentRow::ReadLists);
+        until(&mut screens[first], "the lists", |screen| matches!(&screen.mode, Mode::Tournament { tournament, .. } if tournament.lists.is_some())).await;
+        let text = drawn(&screens[first]);
+        for wanted in ["Your opponent's lists", "'s lists, as registered", "committed to at registration.", "3x "] {
+            assert!(text.contains(wanted), "{wanted:?} is not drawn:\n{text}");
+        }
+        assert!(!text.contains("NOT the lists"), "the lists hold to the commitment:\n{text}");
+        press(&mut screens[first], &[KeyCode::Down, KeyCode::Esc]);
+        assert!(matches!(&screens[first].mode, Mode::Tournament { tournament, .. } if tournament.lists.is_none()), "Escape puts the lists down and stays on the page");
+        until(&mut screens[fourth], "the reading, pushed", |screen| info_of(screen).is_some_and(|info| info.lists_read.len() == 1)).await;
+        assert!(drawn(&screens[fourth]).contains("lists read by"));
+
+        // The pick settles the sides, and both are offered the seat.
+        act(&mut screens[first], TournamentRow::Pick(0, TableRole::Runner));
+        for index in [first, fourth] {
+            until(&mut screens[index], "the pick", |screen| rows_of(screen).contains(&TournamentRow::Sit)).await;
+        }
+        assert!(drawn(&screens[fourth]).contains("you play Corp against"));
+
+        // The organizer picks for the other game and records it.
+        let organizer_rows = rows_of(&screens[0]);
+        assert!(organizer_rows.contains(&TournamentRow::Pick(1, TableRole::Corp)) && !organizer_rows.contains(&TournamentRow::Finish));
+        act(&mut screens[0], TournamentRow::Pick(1, TableRole::Corp));
+        until(&mut screens[0], "game 2 settled", |screen| rows_of(screen).contains(&TournamentRow::Record(1, TableOutcome::CorpWon))).await;
+        assert!(drawn(&screens[0]).contains("Record game 2: the Corp won"));
+        act(&mut screens[0], TournamentRow::Record(1, TableOutcome::CorpWon));
+        until(&mut screens[0], "game 2 recorded", |screen| info_of(screen).is_some_and(|info| info.bracket()[1].winner.player() == Some(&seeds[1]))).await;
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     /// A player who stops looking leaves the lobby: the next to arrive

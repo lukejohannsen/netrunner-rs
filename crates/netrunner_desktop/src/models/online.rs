@@ -88,7 +88,8 @@ use netrunner_core::card::Faction;
 use netrunner_core::decks::{DeckFile, FactionRule};
 use netrunner_core::format::NsgFormat;
 use netrunner_core::rules::Side;
-use netrunner_server::protocol::swiss::Outcome as TableOutcome;
+use netrunner_server::protocol::swiss::cut::{Elimination, Status as CutStatus};
+use netrunner_server::protocol::swiss::{Outcome as TableOutcome, Role as TableRole};
 use netrunner_server::protocol::{event_lobby_id, queue_id, AdminAnswer, AdminRequest, AwardSpec, GameResult, ServerStatus, Chair, EventInfo, EventSpec, LadderRow, Level, LobbyInfo, Milestone, Opponent, Presence, Profile, QueueMode, TournamentInfo, TournamentState};
 pub use netrunner_server::protocol::AwardKind;
 use netrunner_server::MatchSummary;
@@ -259,6 +260,15 @@ pub enum Intent {
     RecordResult(usize, TableOutcome),
     /// Offer the opponent at this round's table an intentional draw.
     OfferDraw,
+    /// The cut (Phase 4 §7 stage 6d): the organizer's cut to the top so
+    /// many; the side the higher seed plays in a game, theirs to pick or
+    /// the organizer's for them; the opponent's lists asked for, here,
+    /// and put down.
+    BeginCut(u32, Elimination),
+    PickSide(usize, TableRole),
+    ReadLists,
+    Lists(tournament::OpponentLists),
+    CloseLists,
     /// The events (Phase 4 §11): one opened by its row; its page's Enter,
     /// Quit event, Find event match — which joins the event's pool and
     /// looks for a game with both active decks — and the operator's
@@ -437,6 +447,9 @@ pub enum Outcome {
     FinishTournament { tournament: String },
     RecordResult { tournament: String, table: usize, outcome: TableOutcome },
     OfferDraw { tournament: String },
+    BeginCut { tournament: String, size: u32, elimination: Elimination },
+    PickSide { tournament: String, game: usize, role: TableRole },
+    ReadLists { tournament: String },
     /// Change the person's servers; the screen writes the file and hands
     /// the list back as `Intent::Servers`.
     EditServers(ServerEdit),
@@ -499,6 +512,11 @@ pub struct ServerState {
     pub tournament_decks: Vec<DeckFile>,
     pub tournament_corp: usize,
     pub tournament_runner: usize,
+    /// The opponent's lists, read before a cut game: up on the open
+    /// tournament's page until they are put down or the seat is taken,
+    /// as lists are handed back when the game begins (Organized Play
+    /// Policies 1.1.8).
+    pub lists: Option<tournament::OpponentLists>,
     /// The server's events (Phase 4 §11), as last listed, whether the
     /// list is an answer yet, and whether this key may hold one.
     pub events: Vec<EventInfo>,
@@ -547,6 +565,7 @@ impl ServerState {
             tournament_decks: Vec::new(),
             tournament_corp: 0,
             tournament_runner: 0,
+            lists: None,
             events: Vec::new(),
             events_listed: false,
             may_hold_events: false,
@@ -616,7 +635,7 @@ impl ServerState {
     /// Whether this key may call the open tournament off (Phase 4 §12):
     /// its organizer, or an operator, before it is over.
     pub fn may_cancel(&self) -> bool {
-        (self.is_organizer() || self.operator) && self.open_tournament().is_some_and(|info| matches!(info.state, TournamentState::Registering | TournamentState::Playing { .. }))
+        (self.is_organizer() || self.operator) && self.open_tournament().is_some_and(|info| matches!(info.state, TournamentState::Registering | TournamentState::Playing { .. } | TournamentState::Cut))
     }
 
     /// Whether this key may drop from the open tournament: entered, in
@@ -641,21 +660,52 @@ impl ServerState {
         let info = self.open_tournament()?;
         match info.state {
             TournamentState::Registering if info.entrants.len() >= 2 => Some("Begin round 1".to_string()),
-            TournamentState::Registering | TournamentState::Finished | TournamentState::Cancelled => None,
+            TournamentState::Registering | TournamentState::Cut | TournamentState::Finished | TournamentState::Cancelled => None,
             TournamentState::Playing { round } => info.current_round().filter(|current| current.complete()).map(|_| format!("Begin round {}", round + 1)),
         }
     }
 
     /// Whether the organizer may end the tournament now: a round is
-    /// being played and complete.
+    /// being played and complete, or the cut has nothing left to play.
     pub fn may_finish(&self) -> bool {
-        self.is_organizer() && self.open_tournament().and_then(TournamentInfo::current_round).is_some_and(|current| current.complete())
+        self.is_organizer() && self.open_tournament().is_some_and(|info| info.current_round().is_some_and(|current| current.complete()) || tournament::cut_is_complete(info))
     }
 
     /// Whether this key has a table this round whose game is still to
-    /// be played, so the seat is offered.
+    /// be played, or a cut game with its sides settled, so the seat is
+    /// offered.
     pub fn may_sit(&self) -> bool {
-        self.open_tournament().and_then(|info| tournament::my_table(info, self.key.as_ref())).is_some_and(|(_, _, table)| table.result.is_none())
+        self.open_tournament().is_some_and(|info| tournament::my_table(info, self.key.as_ref()).is_some_and(|(_, _, table)| table.result.is_none()) || tournament::may_sit_in_cut(info, self.key.as_ref()))
+    }
+
+    /// The cuts the organizer may begin now (`tournament::cuts_on_offer`).
+    pub fn cuts_on_offer(&self) -> Vec<(u32, Elimination)> {
+        if !self.is_organizer() {
+            return Vec::new();
+        }
+        self.open_tournament().map(tournament::cuts_on_offer).unwrap_or_default()
+    }
+
+    /// The cut game whose side is this key's to pick, as its higher seed.
+    pub fn my_pick(&self) -> Option<usize> {
+        self.open_tournament().and_then(|info| tournament::my_pick(info, self.key.as_ref()))
+    }
+
+    /// The cut games whose side this key may pick: its own, and for the
+    /// organizer every game waiting on a pick.
+    pub fn games_to_pick(&self) -> Vec<usize> {
+        let mut games: Vec<usize> = self.my_pick().into_iter().collect();
+        if let Some(info) = self.open_tournament().filter(|_| self.is_organizer()) {
+            let owed: Vec<usize> = tournament::organizer_games(info).into_iter().filter(|(game, status)| *status == CutStatus::Pick && !games.contains(game)).map(|(game, _)| game).collect();
+            games.extend(owed);
+        }
+        games
+    }
+
+    /// Whether this key may read its opponent's lists: a cut game still
+    /// to play.
+    pub fn may_read_lists(&self) -> bool {
+        self.open_tournament().is_some_and(|info| tournament::may_read_lists(info, self.key.as_ref()))
     }
 
     /// The tables of the current round the organizer may record a result
@@ -664,10 +714,13 @@ impl ServerState {
         if !self.is_organizer() {
             return Vec::new();
         }
-        self.open_tournament()
-            .and_then(TournamentInfo::current_round)
-            .map(|current| current.tables.iter().enumerate().filter(|(_, table)| table.result.is_none()).map(|(index, _)| index).collect())
-            .unwrap_or_default()
+        let Some(info) = self.open_tournament() else { return Vec::new() };
+        // In the cut a table is a game, recorded once its sides are
+        // settled, since a result is by chair.
+        if info.state == TournamentState::Cut {
+            return tournament::organizer_games(info).into_iter().filter(|(_, status)| *status == CutStatus::Ready).map(|(game, _)| game).collect();
+        }
+        info.current_round().map(|current| current.tables.iter().enumerate().filter(|(_, table)| table.result.is_none()).map(|(index, _)| index).collect()).unwrap_or_default()
     }
 
     pub fn tournament_side_decks(&self, side: Side) -> Vec<&DeckFile> {
@@ -1648,6 +1701,8 @@ impl OnlineForm {
                     match server.open_tournament().and_then(|info| tournament::my_seed_commitment(info, server.key.as_ref())) {
                         Some(seed_commitment) => {
                             self.notice = None;
+                            // The lists go back as the game begins.
+                            server.lists = None;
                             server.searching = Some(Searching::new(None, None, Opponent::Person));
                             Outcome::Sit { tournament: server.tournament.clone().expect("a table in the open tournament"), seed_commitment }
                         }
@@ -1663,6 +1718,42 @@ impl OnlineForm {
                 Some(server) if self.page == Page::Tournament && server.may_offer_draw() => {
                     self.notice = None;
                     Outcome::OfferDraw { tournament: server.tournament.clone().expect("a table in the open tournament") }
+                }
+                _ => Outcome::Nothing,
+            },
+            Intent::BeginCut(size, elimination) => match &self.server {
+                Some(server) if self.page == Page::Tournament && server.cuts_on_offer().contains(&(size, elimination)) => {
+                    self.notice = None;
+                    Outcome::BeginCut { tournament: server.tournament.clone().expect("the open tournament"), size, elimination }
+                }
+                _ => Outcome::Nothing,
+            },
+            Intent::PickSide(game, role) => match &self.server {
+                Some(server) if self.page == Page::Tournament && server.games_to_pick().contains(&game) => {
+                    self.notice = None;
+                    Outcome::PickSide { tournament: server.tournament.clone().expect("the open tournament"), game, role }
+                }
+                _ => Outcome::Nothing,
+            },
+            Intent::ReadLists => match &self.server {
+                Some(server) if self.page == Page::Tournament && server.may_read_lists() => {
+                    self.notice = None;
+                    Outcome::ReadLists { tournament: server.tournament.clone().expect("the open tournament") }
+                }
+                _ => Outcome::Nothing,
+            },
+            // The lists are the open tournament's or nobody's.
+            Intent::Lists(lists) => match &mut self.server {
+                Some(server) if server.tournament.as_deref() == Some(lists.tournament.as_str()) => {
+                    server.lists = Some(lists);
+                    Outcome::Redraw
+                }
+                _ => Outcome::Nothing,
+            },
+            Intent::CloseLists => match &mut self.server {
+                Some(server) if server.lists.is_some() => {
+                    server.lists = None;
+                    Outcome::Redraw
                 }
                 _ => Outcome::Nothing,
             },
@@ -1749,8 +1840,8 @@ impl OnlineForm {
                         server.award_lines = std::iter::once(format!("{} now holds:", key.fingerprint())).chain(netrunner_client::admin::award_lines(&titles, &badges)).collect();
                     }
                     AdminAnswer::Tournament(info) => match server.tournaments.iter_mut().find(|listed| listed.id == info.id) {
-                        Some(listed) => *listed = info,
-                        None => server.tournaments.push(info),
+                        Some(listed) => *listed = *info,
+                        None => server.tournaments.push(*info),
                     },
                     AdminAnswer::Results { key, games } => server.results = Some((key, games)),
                     // The list again, without the game, and the reason
@@ -3260,7 +3351,7 @@ mod tests {
     }
 
     fn tournament_info(id: &str, organizer: PublicKey, entrants: Vec<netrunner_server::protocol::Entrant>) -> TournamentInfo {
-        TournamentInfo { id: id.into(), name: "Friday".into(), format: NsgFormat::Startup, organizer, state: TournamentState::Registering, entrants, seeding: Vec::new(), rounds: Vec::new(), dropped: Vec::new(), draw_offers: Vec::new(), clock: None, seeds: Vec::new(), prizes: Vec::new() }
+        TournamentInfo { id: id.into(), name: "Friday".into(), format: NsgFormat::Startup, organizer, state: TournamentState::Registering, entrants, seeding: Vec::new(), rounds: Vec::new(), dropped: Vec::new(), draw_offers: Vec::new(), clock: None, seeds: Vec::new(), prizes: Vec::new(), cut: None, lists_read: Vec::new() }
     }
 
     fn entrant(byte: u8) -> netrunner_server::protocol::Entrant {
@@ -3387,6 +3478,88 @@ mod tests {
         form.apply(Intent::Open(Page::MakeTournament));
         assert_eq!(form.apply(Intent::Back), Outcome::Redraw);
         assert_eq!(form.page, Page::Tournaments);
+    }
+
+    /// The cut: the organizer alone is offered it, once the round is
+    /// complete; the higher seed alone picks their game's side, and the
+    /// organizer for a game not theirs; a player reads the opponent's
+    /// lists, which stay up until put down or the seat is taken; the
+    /// seat is offered once the sides are settled; the organizer records
+    /// a settled game and ends the tournament when the bracket is played.
+    #[test]
+    fn the_cut_is_begun_picked_read_and_sat_at() {
+        use netrunner_server::protocol::swiss::cut::Cut;
+        use netrunner_server::protocol::swiss::{Round, Table};
+        let (ann, bo, cy, dee) = (key(1), key(2), key(3), key(4));
+        let mut swiss = tournament_info("K7M2QX", ann, vec![entrant(1), entrant(2), entrant(3), entrant(4)]);
+        swiss.seeding = vec![ann, bo, cy, dee];
+        swiss.rounds = vec![Round { tables: vec![Table { corp: ann, runner: bo, result: Some(TableOutcome::CorpWon) }, Table { corp: cy, runner: dee, result: Some(TableOutcome::CorpWon) }], bye: None }];
+        swiss.state = TournamentState::Playing { round: 1 };
+        let open = |key: PublicKey, info: &TournamentInfo| {
+            let mut form = attached();
+            form.apply(Intent::Profile { key: Some(key), profile: ProfileHere::Unkept });
+            form.apply(Intent::Open(Page::Tournaments));
+            form.apply(Intent::Tournaments(vec![info.clone()]));
+            form.apply(Intent::OpenTournament(0));
+            form
+        };
+
+        // Only the organizer cuts, and only to what is on offer.
+        let mut organizer = open(ann, &swiss);
+        assert!(organizer.server.as_ref().unwrap().cuts_on_offer().contains(&(4, Elimination::Double)));
+        assert_eq!(organizer.apply(Intent::BeginCut(8, Elimination::Double)), Outcome::Nothing, "four remain");
+        assert_eq!(organizer.apply(Intent::BeginCut(4, Elimination::Double)), Outcome::BeginCut { tournament: "K7M2QX".into(), size: 4, elimination: Elimination::Double });
+        let mut entrant_form = open(bo, &swiss);
+        assert!(entrant_form.server.as_ref().unwrap().cuts_on_offer().is_empty());
+        assert_eq!(entrant_form.apply(Intent::BeginCut(4, Elimination::Double)), Outcome::Nothing);
+
+        // Seeded ann, cy, bo, dee: ann picks against dee, cy against bo.
+        let mut cut = swiss.clone();
+        let order: Vec<PublicKey> = cut.standings().into_iter().map(|row| row.key).collect();
+        assert_eq!(order, vec![ann, cy, bo, dee]);
+        cut.cut = Some(Box::new(Cut::begin(&order, 4, Elimination::Double, &[])));
+        cut.state = TournamentState::Cut;
+        cut.seeds = vec![netrunner_server::protocol::statements::TableSeed { round: 1, table: 1, commitment: "game2".into(), reveal: None }];
+        organizer.apply(Intent::Tournament(cut.clone()));
+        let server = organizer.server.as_ref().unwrap();
+        assert_eq!((server.my_pick(), server.games_to_pick()), (Some(0), vec![0, 1]), "her own game, and cy's as the organizer");
+        assert!(server.next_round().is_none() && !server.may_finish() && !server.may_sit() && server.may_cancel() && server.tables_to_record().is_empty());
+        assert_eq!(organizer.apply(Intent::BeginRound), Outcome::Nothing);
+        assert_eq!(organizer.apply(Intent::PickSide(1, TableRole::Corp)), Outcome::PickSide { tournament: "K7M2QX".into(), game: 1, role: TableRole::Corp });
+
+        // bo, the lower seed of game 2: no pick, the lists, no seat yet.
+        let mut form = open(bo, &cut);
+        let server = form.server.as_ref().unwrap();
+        assert!(server.games_to_pick().is_empty() && server.may_read_lists() && !server.may_sit() && server.may_drop());
+        assert_eq!(form.apply(Intent::PickSide(1, TableRole::Corp)), Outcome::Nothing);
+        assert_eq!(form.apply(Intent::Sit), Outcome::Nothing, "the higher seed has not picked");
+        assert_eq!(form.apply(Intent::ReadLists), Outcome::ReadLists { tournament: "K7M2QX".into() });
+        let lists = tournament::OpponentLists { tournament: "K7M2QX".into(), game: 1, of: cy, corp: deck("brick_stack"), runner: deck("dashing_mad"), salt: "s".into() };
+        assert_eq!(form.apply(Intent::Lists(tournament::OpponentLists { tournament: "OTHER".into(), ..lists.clone() })), Outcome::Nothing, "another tournament's are nobody's");
+        assert_eq!(form.apply(Intent::Lists(lists.clone())), Outcome::Redraw);
+        assert_eq!(form.apply(Intent::CloseLists), Outcome::Redraw);
+        assert_eq!(form.apply(Intent::CloseLists), Outcome::Nothing);
+        form.apply(Intent::Lists(lists));
+
+        // cy picks: bo may sit, with the game's commitment, and the lists
+        // go back as the seat is taken.
+        cut.cut.as_mut().unwrap().games[1].pick = Some(TableRole::Corp);
+        form.apply(Intent::Tournament(cut.clone()));
+        assert!(form.server.as_ref().unwrap().may_sit());
+        assert_eq!(form.apply(Intent::Sit), Outcome::Sit { tournament: "K7M2QX".into(), seed_commitment: "game2".into() });
+        assert_eq!(form.server.as_ref().unwrap().lists, None);
+
+        // The organizer records the settled game, not the unpicked one.
+        organizer.apply(Intent::Tournament(cut.clone()));
+        assert_eq!(organizer.server.as_ref().unwrap().tables_to_record(), vec![1]);
+        assert_eq!(organizer.apply(Intent::RecordResult(0, TableOutcome::Tie)), Outcome::Nothing);
+        assert_eq!(organizer.apply(Intent::RecordResult(1, TableOutcome::CorpWon)), Outcome::RecordResult { tournament: "K7M2QX".into(), table: 1, outcome: TableOutcome::CorpWon });
+        assert_eq!(organizer.apply(Intent::FinishTournament), Outcome::Nothing, "games remain");
+        // Everyone but ann drops: nothing is left to play, and she ends it.
+        cut.dropped = vec![bo, cy, dee];
+        organizer.apply(Intent::Tournament(cut));
+        assert!(organizer.server.as_ref().unwrap().may_finish());
+        assert_eq!(organizer.apply(Intent::FinishTournament), Outcome::FinishTournament { tournament: "K7M2QX".into() });
     }
 
     /// A tournament in its rounds: a paired key is offered its seat and the

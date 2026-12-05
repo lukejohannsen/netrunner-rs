@@ -240,6 +240,9 @@ pub enum Event {
     Tournament(TournamentInfo),
     /// Making, entering or leaving a tournament refused, with the reason.
     TournamentRefused(String),
+    /// The opponent's lists, read before a cut game (Phase 4 §7 stage
+    /// 6d).
+    Lists(crate::tournament::OpponentLists),
     /// The answer to `ListEvents` (Phase 4 §11): every event the server
     /// holds, and whether this key may hold one.
     Events { events: Vec<EventInfo>, operator: bool },
@@ -467,6 +470,9 @@ impl Connection {
             (Phase::Attached | Phase::Queued | Phase::Joined, ServerMessage::TournamentRefused { reason }) => {
                 self.events.push_back(Event::TournamentRefused(reason));
             }
+            (Phase::Attached | Phase::Queued | Phase::Joined, ServerMessage::Lists { tournament, game, of, corp, runner, salt }) => {
+                self.events.push_back(Event::Lists(crate::tournament::OpponentLists { tournament, game, of, corp: *corp, runner: *runner, salt }));
+            }
             (Phase::Attached | Phase::Queued | Phase::Joined, ServerMessage::Events { events, operator }) => {
                 self.events.push_back(Event::Events { events, operator });
             }
@@ -672,6 +678,9 @@ impl Connection {
             | ClientMessage::CancelTournament { .. }
             | ClientMessage::RecordResult { .. }
             | ClientMessage::OfferDraw { .. }
+            | ClientMessage::BeginCut { .. }
+            | ClientMessage::PickSide { .. }
+            | ClientMessage::ReadLists { .. }
             | ClientMessage::ListEvents
             | ClientMessage::HoldEvent { .. }
             | ClientMessage::CloseEvent { .. }
@@ -1408,7 +1417,7 @@ mod tests {
         let payload = statement.verify(REGISTRATION_TAG).expect("signed by this key");
         assert_eq!(serde_json::from_str::<RegistrationStatement>(payload).unwrap(), said);
 
-        let info = TournamentInfo { id: "K7M2QX".into(), name: "Friday".into(), format: NsgFormat::Startup, organizer: me, state: netrunner_protocol::TournamentState::Registering, entrants: vec![], seeding: vec![], rounds: vec![], dropped: vec![], draw_offers: vec![], clock: None, seeds: vec![], prizes: vec![] };
+        let info = TournamentInfo { id: "K7M2QX".into(), name: "Friday".into(), format: NsgFormat::Startup, organizer: me, state: netrunner_protocol::TournamentState::Registering, entrants: vec![], seeding: vec![], rounds: vec![], dropped: vec![], draw_offers: vec![], clock: None, seeds: vec![], prizes: vec![], cut: None, lists_read: vec![] };
         conn.on_message(ServerMessage::Tournament { tournament: info.clone() }, t0);
         conn.on_message(ServerMessage::TournamentRefused { reason: "no such tournament".into() }, t0);
         conn.on_message(ServerMessage::Tournaments { tournaments: vec![info.clone()] }, t0);

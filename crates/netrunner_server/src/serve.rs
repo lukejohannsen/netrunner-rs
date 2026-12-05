@@ -89,9 +89,10 @@ use netrunner_session::{MatchRecordHeader, RecordedBot};
 
 use crate::match_session::{Finished, MatchSession, PlayerSlot, ReattachHandle, TurnTimeout, DEFAULT_RECONNECT_GRACE};
 use crate::protocol::statements::{self, Receipt, ReceiptSeat, RegistrationStatement, SeatStatement, SeedReveal, TableSeat, TableSeed, RECEIPT_TAG, REGISTRATION_TAG, SEAT_TAG};
+use crate::protocol::swiss::cut::Status as CutStatus;
 use crate::protocol::swiss::{self, Outcome as TableOutcome, Role as TableRole};
 use crate::protocol::{DrawOffer, RoundClock};
-use crate::protocol::{event_code, event_lobby_id, queue_id, AdminAnswer, AdminRequest, Award, AwardKind, AwardSpec, GameResult, Prize, ResultSeat, ServerStatus, RESULTS_LIMIT, Chair, ClientMessage, Entrant, EventInfo, EventSpec, FormatStanding, LadderRow, LobbyInfo, MatchSummary, Opponent, Presence, Profile, QueueMode, ServerMessage, TournamentInfo, TournamentState, LADDER_LIMIT, LADDER_MIN_GAMES};
+use crate::protocol::{event_code, event_lobby_id, queue_id, AdminAnswer, AdminRequest, Award, AwardKind, AwardSpec, GameResult, Prize, ResultSeat, ServerStatus, RESULTS_LIMIT, Chair, ClientMessage, Entrant, EventInfo, EventSpec, FormatStanding, LadderRow, ListRead, LobbyInfo, MatchSummary, Opponent, Presence, Profile, QueueMode, ServerMessage, TournamentInfo, TournamentState, LADDER_LIMIT, LADDER_MIN_GAMES};
 use crate::fixtures::DealtMatchup;
 use crate::queue::{self, Wants};
 use crate::{fixtures, net};
@@ -508,6 +509,16 @@ struct Tournament {
     /// What the final standings win, set by an operator (Phase 4 §12)
     /// and granted at the finish (`Shared::grant_prizes`).
     prizes: Vec<Prize>,
+    /// The cut, once the organizer has begun it (Phase 4 §7 stage 6d).
+    /// Its games are tables of the round after the last Swiss round, so
+    /// a seat, a seed and a receipt name one as they name any table
+    /// (`cut_round`). Defaulted, for a tournament stored before the cut.
+    #[serde(default)]
+    cut: Option<swiss::cut::Cut<PublicKey>>,
+    /// Who was shown their opponent's lists before which cut game
+    /// (Organized Play Policies 1.1.8): the server's record that it did.
+    #[serde(default)]
+    lists_read: Vec<ListRead>,
 }
 
 /// One table's half of the seed the server holds: its secret, never sent
@@ -569,8 +580,41 @@ impl Tournament {
                 let index = round as usize - 1;
                 self.rounds.get(index).map(|current| (index, current))
             }
-            TournamentState::Registering | TournamentState::Finished | TournamentState::Cancelled => None,
+            TournamentState::Registering | TournamentState::Cut | TournamentState::Finished | TournamentState::Cancelled => None,
         }
+    }
+
+    /// The round a cut game is addressed under: the one after the last
+    /// Swiss round, its tables the bracket's games.
+    fn cut_round(&self) -> usize {
+        self.rounds.len()
+    }
+
+    /// The cut game `key` has still to play, if the cut is on and they
+    /// have one: both players known and no result.
+    fn open_cut_game(&self, key: &PublicKey) -> Option<swiss::cut::Game<PublicKey>> {
+        if self.state != TournamentState::Cut {
+            return None;
+        }
+        self.cut.as_ref()?.bracket(&self.dropped).into_iter().find(|game| game.open() && game.seats(key))
+    }
+
+    /// Whether the table a seed or a seat names has its result: a Swiss
+    /// table's, or a cut game's.
+    fn has_result(&self, round: usize, table: usize) -> bool {
+        match self.rounds.get(round) {
+            Some(swiss) => swiss.tables.get(table).is_some_and(|table| table.result.is_some()),
+            None => round == self.cut_round() && self.cut.as_ref().and_then(|cut| cut.games.get(table)).is_some_and(|game| game.result.is_some()),
+        }
+    }
+
+    /// Every entrant by place, best first: the cut's players by how far
+    /// they went, then the rest as the Swiss left them.
+    fn places(&self) -> Vec<PublicKey> {
+        let mut places = self.cut.as_ref().map_or_else(Vec::new, |cut| cut.placings(&self.dropped));
+        let rest: Vec<PublicKey> = swiss::standings(&self.seeding, &self.rounds).into_iter().map(|row| row.key).filter(|key| !places.contains(key)).collect();
+        places.extend(rest);
+        places
     }
 
     /// The tournament as the wire reports it: the entrants by their
@@ -588,14 +632,9 @@ impl Tournament {
             draw_offers: self.draw_offers.clone(),
             clock: self.clock,
             prizes: self.prizes.clone(),
-            seeds: self
-                .seeds
-                .iter()
-                .map(|seed| {
-                    let revealed = self.rounds.get(seed.round).and_then(|round| round.tables.get(seed.table)).is_some_and(|table| table.result.is_some());
-                    seed.published(revealed)
-                })
-                .collect(),
+            cut: self.cut.clone().map(Box::new),
+            lists_read: self.lists_read.clone(),
+            seeds: self.seeds.iter().map(|seed| seed.published(self.has_result(seed.round, seed.table))).collect(),
             entrants: self
                 .entrants
                 .iter()
@@ -1218,9 +1257,17 @@ impl Shared {
         let mut registry = self.lock();
         registry.tables.remove(&table);
         let Some(tournament) = registry.tournaments.0.get_mut(&table.tournament).filter(|tournament| tournament.state != TournamentState::Cancelled) else { return };
-        let Some(slot) = tournament.rounds.get_mut(table.round).and_then(|round| round.tables.get_mut(table.table)) else { return };
-        if slot.result.is_none() {
-            slot.result = Some(outcome);
+        // A cut game is a table of the round after the Swiss; a tie there
+        // is the higher seed's when the bracket reads it (1.1.12).
+        let cut_round = tournament.cut_round();
+        let slot = match tournament.rounds.get_mut(table.round) {
+            Some(round) => round.tables.get_mut(table.table).map(|slot| &mut slot.result),
+            None if table.round == cut_round => tournament.cut.as_mut().and_then(|cut| cut.games.get_mut(table.table)).map(|game| &mut game.result),
+            None => None,
+        };
+        let Some(result) = slot else { return };
+        if result.is_none() {
+            *result = Some(outcome);
         }
         tournament.draw_offers.retain(|offer| offer.table != table.table);
         self.save_tournament(&registry, &table.tournament);
@@ -1239,18 +1286,20 @@ impl Shared {
     }
 
     /// The prizes of tournament `id`, which has just finished, granted
-    /// to the places of its final standings — every entrant ranked,
-    /// a drop included, since a drop keeps the standing they earned —
+    /// to the places of its final standings — the cut's players by how
+    /// far they went, where there was a cut, then every other entrant as
+    /// the Swiss ranked them, a drop included, since a drop keeps the
+    /// standing they earned —
     /// each filed under `tournament:<id>`. A place past the entrants goes
     /// to nobody. Under the caller's lock; the rows go through the writer.
     fn grant_prizes(&self, registry: &Registry, id: &str) {
         let (Some(writer), Some(tournament)) = (&self.store, registry.tournaments.0.get(id)) else { return };
-        let standings = swiss::standings(&tournament.seeding, &tournament.rounds);
+        let places = tournament.places();
         let now = unix_now() as i64;
         for prize in &tournament.prizes {
-            let Some(standing) = standings.get(prize.place as usize - 1) else { continue };
-            tracing::info!(tournament = id, place = prize.place, key = %standing.key.fingerprint(), award = prize.award.name, kind = ?prize.award.kind, "a tournament's prize granted");
-            let row = StoredAward { key: standing.key.rating_id(), kind: prize.award.kind.key().to_string(), name: prize.award.name.clone(), earned_at: now, source: format!("tournament:{id}") };
+            let Some(winner) = places.get(prize.place as usize - 1) else { continue };
+            tracing::info!(tournament = id, place = prize.place, key = %winner.fingerprint(), award = prize.award.name, kind = ?prize.award.kind, "a tournament's prize granted");
+            let row = StoredAward { key: winner.rating_id(), kind: prize.award.kind.key().to_string(), name: prize.award.name.clone(), earned_at: now, source: format!("tournament:{id}") };
             writer.write("a prize", move |store| async move { store.grant(&row).await });
         }
     }

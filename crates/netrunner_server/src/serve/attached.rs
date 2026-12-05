@@ -244,6 +244,20 @@ impl Attached {
                 Ok(tournament) => self.send(ServerMessage::Tournament { tournament }),
                 Err(reason) => self.send(ServerMessage::TournamentRefused { reason }),
             },
+            // The cut (Phase 4 §7 stage 6d): the organizer's to begin, the
+            // higher seed's side to pick, the opponent's lists to read.
+            ClientMessage::BeginCut { tournament, size, elimination } => match self.begin_cut(&tournament, size as usize, elimination) {
+                Ok(tournament) => self.send(ServerMessage::Tournament { tournament }),
+                Err(reason) => self.send(ServerMessage::TournamentRefused { reason }),
+            },
+            ClientMessage::PickSide { tournament, game, role } => match self.pick_side(&tournament, game, role) {
+                Ok(tournament) => self.send(ServerMessage::Tournament { tournament }),
+                Err(reason) => self.send(ServerMessage::TournamentRefused { reason }),
+            },
+            ClientMessage::ReadLists { tournament } => match self.read_lists(&tournament) {
+                Ok(lists) => self.send(lists),
+                Err(reason) => self.send(ServerMessage::TournamentRefused { reason }),
+            },
             ClientMessage::Sit { tournament, seed_commitment, nonce } => {
                 if playing.is_some() {
                     return self.send(ServerMessage::SeekRefused { reason: "already looking for a game, or playing one: cancel first".into() });
@@ -510,7 +524,7 @@ impl Attached {
                 break id;
             }
         };
-        let tournament = Tournament { name, format, organizer, created_at: unix_now(), state: TournamentState::Registering, entrants: Vec::new(), seeding: Vec::new(), rounds: Vec::new(), dropped: Vec::new(), draw_offers: Vec::new(), clock: None, seeds: Vec::new(), prizes: Vec::new() };
+        let tournament = Tournament { name, format, organizer, created_at: unix_now(), state: TournamentState::Registering, entrants: Vec::new(), seeding: Vec::new(), rounds: Vec::new(), dropped: Vec::new(), draw_offers: Vec::new(), clock: None, seeds: Vec::new(), prizes: Vec::new(), cut: None, lists_read: Vec::new() };
         let info = tournament.info(&id);
         registry.tournaments.0.insert(id.clone(), tournament);
         self.shared.save_tournament(&registry, &id);
@@ -598,8 +612,21 @@ impl Attached {
                         Some(TableRole::Corp) => TableOutcome::RunnerWon,
                         _ => TableOutcome::CorpWon,
                     };
-                    (TableRef { tournament: id.clone(), round, table }, outcome)
+                    (TableRef { tournament: id.clone(), round, table }, Some(outcome))
                 })
+            }
+            // A drop in the cut forfeits what is not played: the bracket
+            // reads the drop and the opponent advances, so no result is
+            // written. Someone the cut left behind has nothing to drop
+            // from: their standing is final.
+            TournamentState::Cut => {
+                if tournament.dropped.contains(&key) {
+                    return Err("you have dropped already".into());
+                }
+                if !tournament.cut.as_ref().is_some_and(|cut| cut.seeds.contains(&key)) {
+                    return Err("the Swiss is over and you are not in the cut: your standing is final".into());
+                }
+                tournament.open_cut_game(&key).map(|game| (TableRef { tournament: id.clone(), round: tournament.cut_round(), table: game.index }, None))
             }
         };
         if let Some((table_ref, _)) = &forfeit {
@@ -617,7 +644,7 @@ impl Attached {
             tournament.entrants.retain(|entry| entry.key != key);
         } else {
             tournament.dropped.push(key);
-            if let Some((table_ref, outcome)) = forfeit {
+            if let Some((table_ref, Some(outcome))) = forfeit {
                 tournament.rounds[table_ref.round].tables[table_ref.table].result = Some(outcome);
                 tournament.draw_offers.retain(|offer| offer.table != table_ref.table);
             }
@@ -671,6 +698,7 @@ impl Attached {
                     return Err("fewer than two players remain: end the tournament".into());
                 }
             }
+            TournamentState::Cut => return Err("the cut has begun: the Swiss is over".into()),
             TournamentState::Finished | TournamentState::Cancelled => return Err("the tournament is over".into()),
         }
         let next = swiss::pair(&tournament.seeding, &tournament.rounds, &tournament.dropped);
@@ -707,6 +735,11 @@ impl Attached {
                     return Err("a table of this round has no result yet".into());
                 }
             }
+            TournamentState::Cut => {
+                if !tournament.cut.as_ref().is_some_and(|cut| cut.complete(&tournament.dropped)) {
+                    return Err("a game of the cut is still to be played".into());
+                }
+            }
         }
         tournament.state = TournamentState::Finished;
         let info = tournament.info(&id);
@@ -734,7 +767,7 @@ impl Attached {
         match tournament.state {
             TournamentState::Finished => return Err("the tournament is over".into()),
             TournamentState::Cancelled => return Err("the tournament was called off already".into()),
-            TournamentState::Registering | TournamentState::Playing { .. } => {}
+            TournamentState::Registering | TournamentState::Playing { .. } | TournamentState::Cut => {}
         }
         let waiting: Vec<TableRef> = registry.tables.iter().filter(|(table, state)| table.tournament == id && matches!(state, TableState::Waiting(_))).map(|(table, _)| table.clone()).collect();
         for table in waiting {
@@ -762,12 +795,27 @@ impl Attached {
         let mut registry = self.shared.lock();
         let round = {
             let tournament = self.held(&mut registry, &id)?;
-            let (round, current) = tournament.current().ok_or("no round is being played")?;
-            let slot = current.tables.get(table).ok_or("no such table this round")?;
-            if slot.result.is_some() {
-                return Err("that table has its result".into());
+            if tournament.state == TournamentState::Cut {
+                // A cut game, by its index: one both players have reached
+                // and whose sides are settled, since a result is by chair.
+                let bracket = tournament.cut.as_ref().map_or_else(Vec::new, |cut| cut.bracket(&tournament.dropped));
+                let game = bracket.get(table).ok_or("no such game in the cut")?;
+                match game.status {
+                    CutStatus::Played => return Err("that game has its result".into()),
+                    CutStatus::Skipped => return Err("that game is not played: its winner advanced without one".into()),
+                    CutStatus::Waiting => return Err("that game's players are not both known yet".into()),
+                    CutStatus::Pick => return Err("the higher seed has not picked a side there: pick one for them first".into()),
+                    CutStatus::Ready => {}
+                }
+                tournament.cut_round()
+            } else {
+                let (round, current) = tournament.current().ok_or("no round is being played")?;
+                let slot = current.tables.get(table).ok_or("no such table this round")?;
+                if slot.result.is_some() {
+                    return Err("that table has its result".into());
+                }
+                round
             }
-            round
         };
         let table_ref = TableRef { tournament: id.clone(), round, table };
         match registry.tables.remove(&table_ref) {
@@ -779,7 +827,10 @@ impl Attached {
             None => {}
         }
         let tournament = registry.tournaments.0.get_mut(&id).ok_or("no such tournament")?;
-        tournament.rounds[round].tables[table].result = Some(outcome);
+        match tournament.rounds.get_mut(round) {
+            Some(swiss) => swiss.tables[table].result = Some(outcome),
+            None => tournament.cut.as_mut().ok_or("the cut is missing")?.games[table].result = Some(outcome),
+        }
         tournament.draw_offers.retain(|offer| offer.table != table);
         let info = tournament.info(&id);
         self.shared.save_tournament(&registry, &id);
@@ -802,6 +853,9 @@ impl Attached {
         let mut registry = self.shared.lock();
         let (round, table, opponent) = {
             let tournament = registry.tournaments.0.get(&id).ok_or("no such tournament")?;
+            if tournament.state == TournamentState::Cut {
+                return Err("an elimination game is not drawn: a tie there is the higher seed's (1.1.12)".into());
+            }
             let (round, current) = tournament.current().ok_or("no round is being played")?;
             let (table, slot) = current.table_of(&key).ok_or("you have no table this round")?;
             if slot.result.is_some() {
@@ -837,6 +891,117 @@ impl Attached {
         Ok(info)
     }
 
+    /// The organizer ends the Swiss and begins the cut: the top `size`
+    /// of the standings among those who have not dropped, seeded as they
+    /// stand (1.1.6). The round being played must be complete, as for
+    /// the next round. Every game's seed secret is made now and its
+    /// commitment published with the bracket, before any player has a
+    /// nonce to bring, as a round's are when it is paired; and the
+    /// tosses single elimination's sides are read off (1.1.11) come off
+    /// the daemon's seed and the tournament's age, as the seeding did.
+    fn begin_cut(&self, id: &str, size: usize, elimination: swiss::cut::Elimination) -> Result<TournamentInfo, String> {
+        let id = id.trim().to_uppercase();
+        let mut registry = self.shared.lock();
+        let seed = self.shared.base_seed;
+        let tournament = self.held(&mut registry, &id)?;
+        match tournament.state {
+            TournamentState::Registering => return Err("a cut is made from the standings: play the Swiss first".into()),
+            TournamentState::Cut => return Err("the cut has begun already".into()),
+            TournamentState::Finished | TournamentState::Cancelled => return Err("the tournament is over".into()),
+            TournamentState::Playing { .. } => {
+                let (_, current) = tournament.current().ok_or("the round being played is missing")?;
+                if !current.complete() {
+                    return Err("a table of this round has no result yet".into());
+                }
+            }
+        }
+        let order: Vec<PublicKey> = swiss::standings(&tournament.seeding, &tournament.rounds).into_iter().map(|row| row.key).filter(|key| !tournament.dropped.contains(key)).collect();
+        if let Some(problem) = swiss::cut::problem(size, elimination, order.len()) {
+            return Err(problem);
+        }
+        use rand::Rng;
+        use rand::SeedableRng;
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed.wrapping_add(tournament.created_at).wrapping_add(1));
+        let toss: Vec<bool> = (0..swiss::cut::games_in(size, elimination)).map(|_| rng.random()).collect();
+        let cut = swiss::cut::Cut::begin(&order, size, elimination, &toss);
+        let round = tournament.cut_round();
+        for table in 0..cut.games.len() {
+            let secret = netrunner_identity::sha256_hex(&rand::random::<[u8; 32]>());
+            tournament.seeds.push(TableSecret { round, table, secret, nonces: None });
+        }
+        tournament.cut = Some(cut);
+        tournament.draw_offers.clear();
+        tournament.clock = None;
+        tournament.state = TournamentState::Cut;
+        let info = tournament.info(&id);
+        self.shared.save_tournament(&registry, &id);
+        self.shared.announce(&registry, &id, Some(self.link));
+        Ok(info)
+    }
+
+    /// The side the higher seed plays in a cut game where the choice is
+    /// theirs (1.1.11): the higher seed's own, or the organizer's, who
+    /// has the final say (3.2.1) and is the one to ask when the higher
+    /// seed is not there to choose. Not once the side is settled: a
+    /// pick is made once, reading the lists, and a game is sat at on it.
+    fn pick_side(&self, id: &str, game: usize, role: TableRole) -> Result<TournamentInfo, String> {
+        let key = self.key.ok_or("a side is picked by a key: prove one before attaching")?;
+        let id = id.trim().to_uppercase();
+        let mut registry = self.shared.lock();
+        let tournament = registry.tournaments.0.get_mut(&id).ok_or("no such tournament")?;
+        if tournament.state != TournamentState::Cut {
+            return Err("no cut is being played".into());
+        }
+        let cut = tournament.cut.as_mut().ok_or("the cut is missing")?;
+        let bracket = cut.bracket(&tournament.dropped);
+        let slot = bracket.get(game).ok_or("no such game in the cut")?;
+        if slot.status != CutStatus::Pick {
+            return Err("that game has no side to pick".into());
+        }
+        if slot.higher.player() != Some(&key) && tournament.organizer != key {
+            return Err("the side is the higher seed's to pick".into());
+        }
+        cut.games[game].pick = Some(role);
+        let info = tournament.info(&id);
+        self.shared.save_tournament(&registry, &id);
+        self.shared.announce(&registry, &id, Some(self.link));
+        Ok(info)
+    }
+
+    /// This key reads its opponent's two lists before their cut game, as
+    /// lists are handed across the table there (1.1.8): both decks,
+    /// since the higher seed chooses a side reading them (1.1.11), and
+    /// the salt, so the reader can hold them to the commitment published
+    /// at registration. Not once the game is under way — the lists are
+    /// taken back when it begins — and never in the Swiss. The reading
+    /// is kept and published (`TournamentInfo::lists_read`), once per
+    /// game and reader: the server's record that it showed them.
+    fn read_lists(&self, id: &str) -> Result<ServerMessage, String> {
+        let key = self.key.ok_or("lists are shown to a key: prove one before attaching")?;
+        let id = id.trim().to_uppercase();
+        let mut registry = self.shared.lock();
+        let tournament = registry.tournaments.0.get(&id).ok_or("no such tournament")?;
+        if tournament.state != TournamentState::Cut {
+            return Err("lists are private outside the cut (1.1.8)".into());
+        }
+        let game = tournament.open_cut_game(&key).ok_or("you have no game to play in the cut")?;
+        let opponent = *game.opponent_of(&key).expect("an open game has two players");
+        let table_ref = TableRef { tournament: id.clone(), round: tournament.cut_round(), table: game.index };
+        if matches!(registry.tables.get(&table_ref), Some(TableState::Playing(_))) {
+            return Err("your game is under way: the lists were for before it".into());
+        }
+        let entry = tournament.entry(&opponent).ok_or("your opponent is not entered")?;
+        let lists = ServerMessage::Lists { tournament: id.clone(), game: game.index, of: opponent, corp: Box::new(entry.corp.clone()), runner: Box::new(entry.runner.clone()), salt: entry.salt.clone() };
+        let read = ListRead { game: game.index, by: key };
+        if !tournament.lists_read.contains(&read) {
+            let tournament = registry.tournaments.0.get_mut(&id).ok_or("no such tournament")?;
+            tournament.lists_read.push(read);
+            self.shared.save_tournament(&registry, &id);
+            self.shared.announce(&registry, &id, None);
+        }
+        Ok(lists)
+    }
+
     /// This key takes its seat at this round's table. The first to sit
     /// waits, as a seek does; the second starts the game, dealt from the
     /// two registered lists on the sides the pairing gave — nothing is
@@ -857,16 +1022,31 @@ impl Attached {
         }
         let (round, table, format, mine, theirs, round_end, secret, salts) = {
             let tournament = registry.tournaments.0.get(&id).ok_or("no such tournament")?;
-            let (round, current) = tournament.current().ok_or("no round is being played")?;
-            let (table, slot) = current.table_of(&key).ok_or("you have no table this round")?;
-            if slot.result.is_some() {
-                return Err("that table has its result".into());
-            }
-            if tournament.time_called() {
-                return Err("time is called for this round: the organizer records the table".into());
-            }
-            let role = slot.role_of(&key).expect("table_of found this key");
-            let opponent = *slot.opponent_of(&key).expect("a table has two seats");
+            // Where this key sits: a table of the Swiss round being
+            // played, or its game of the cut once both players have
+            // reached it and the sides are settled. A cut game's clock
+            // is its own, a round's length from the moment it starts:
+            // the bracket has no round every game begins in.
+            let (round, table, role, opponent, round_end) = if tournament.state == TournamentState::Cut {
+                let game = tournament.open_cut_game(&key).ok_or("you have no game to play in the cut")?;
+                let role = match game.role_of(&key) {
+                    Some(role) => role,
+                    None if game.higher.player() == Some(&key) => return Err("pick your side first: the choice is the higher seed's".into()),
+                    None => return Err("the higher seed has not picked a side yet".into()),
+                };
+                let opponent = *game.opponent_of(&key).expect("an open game has two players");
+                (tournament.cut_round(), game.index, role, opponent, Some(tokio::time::Instant::now() + self.shared.options.round_length))
+            } else {
+                let (round, current) = tournament.current().ok_or("no round is being played")?;
+                let (table, slot) = current.table_of(&key).ok_or("you have no table this round")?;
+                if slot.result.is_some() {
+                    return Err("that table has its result".into());
+                }
+                if tournament.time_called() {
+                    return Err("time is called for this round: the organizer records the table".into());
+                }
+                (round, table, slot.role_of(&key).expect("table_of found this key"), *slot.opponent_of(&key).expect("a table has two seats"), tournament.round_end())
+            };
             let deck_for = |entry: &Entry, role: TableRole| match role {
                 TableRole::Corp => Box::new(entry.corp.clone()),
                 TableRole::Runner => Box::new(entry.runner.clone()),
@@ -886,7 +1066,7 @@ impl Attached {
                 TableRole::Corp => [salt_of(&key), salt_of(&opponent)],
                 TableRole::Runner => [salt_of(&opponent), salt_of(&key)],
             };
-            (round, table, tournament.format, (role, mine), theirs, tournament.round_end(), secret.secret.clone(), salts)
+            (round, table, tournament.format, (role, mine), theirs, round_end, secret.secret.clone(), salts)
         };
         let table_ref = TableRef { tournament: id.clone(), round, table };
         let (out_tx, out) = mpsc::unbounded_channel::<ServerMessage>();
@@ -1080,7 +1260,7 @@ impl Attached {
             AdminRequest::Status => Ok(AdminAnswer::Status(self.shared.status())),
             AdminRequest::Grant { key, award } => self.shared.change_award(operator, key, award, true).await,
             AdminRequest::Revoke { key, award } => self.shared.change_award(operator, key, award, false).await,
-            AdminRequest::SetPrizes { tournament, prizes } => self.set_prizes(&tournament, prizes).map(AdminAnswer::Tournament),
+            AdminRequest::SetPrizes { tournament, prizes } => self.set_prizes(&tournament, prizes).map(|info| AdminAnswer::Tournament(Box::new(info))),
             AdminRequest::Results { key } => self.shared.results_of(key).await,
             AdminRequest::Void { match_id, reason } => self.shared.void(operator, match_id, reason),
             AdminRequest::Drain => {

@@ -152,7 +152,12 @@ pub async fn admin(config: &crate::config::Config, action: crate::config::AdminA
                 }
                 return Ok(());
             }
-            Some(AttachedEvent::Tournament(info) | AttachedEvent::Admin(AdminAnswer::Tournament(info))) => {
+            Some(event @ (AttachedEvent::Tournament(_) | AttachedEvent::Admin(AdminAnswer::Tournament(_)))) => {
+                let info = match event {
+                    AttachedEvent::Tournament(info) => info,
+                    AttachedEvent::Admin(AdminAnswer::Tournament(info)) => *info,
+                    _ => unreachable!("matched just above"),
+                };
                 println!("{}", netrunner_client::tournament::line(&info));
                 for line in netrunner_client::tournament::prize_lines(&info) {
                     println!("  {line}");
