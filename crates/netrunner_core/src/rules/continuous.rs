@@ -500,8 +500,9 @@ pub(crate) fn any_damage_chooser(state: &GameState, registry: &CardRegistry) -> 
 
 /// The most `side` may bid when secretly spending (Government
 /// Investigations: `ContinuousKind::BidAtMost`), or `None` with no limit
-/// but their credits.
-pub(crate) fn bid_limit(state: &GameState, registry: &CardRegistry, side: Side) -> Option<u32> {
+/// but their credits. Public for the bots' reading of a psi game ahead of
+/// it (Phase 5 §89).
+pub fn bid_limit(state: &GameState, registry: &CardRegistry, side: Side) -> Option<u32> {
     let mut limit: Option<u32> = None;
     for_each_applying(state, registry, Target::Bound(side), |kind| matches!(kind, ContinuousKind::BidAtMost(_)), |effect, _, _| {
         if let ContinuousKind::BidAtMost(most) = effect.kind {
@@ -1651,8 +1652,9 @@ pub(crate) fn cannot_install_card(state: &GameState, registry: &CardRegistry, ca
 /// Whether the Runner spends first in a trace initiated now
 /// (`ContinuousKind::RunnerSpendsFirst`, Surveillance Sweep's "The Runner
 /// must spend credits first for each trace attempt during a run", whose
-/// `while` says "during a run"). Asked once, by `ability::start_trace`.
-pub(crate) fn runner_spends_first(state: &GameState, registry: &CardRegistry) -> bool {
+/// `while` says "during a run"). Asked by `ability::start_trace`, and by
+/// the bots of a run they have not made yet (Phase 5 §89).
+pub fn runner_spends_first(state: &GameState, registry: &CardRegistry) -> bool {
     any(state, registry, Target::Player(Side::Corp), |kind| *kind == ContinuousKind::RunnerSpendsFirst)
 }
 

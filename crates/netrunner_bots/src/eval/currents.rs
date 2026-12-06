@@ -48,9 +48,15 @@
 //! Seizure), bad publicity the Corp is considered to have (Corporate
 //! Scandal), the Corp's hand size (Itinerant Protesters), the cards the
 //! Corp holds as installs to come (Traffic Jam, Hacktivist Meeting), and
-//! a text a current gained (Media Blitz). Interdiction's "cannot rez
-//! non-ice cards during the Runner's turn" is a prohibition, not a price,
-//! and is not read: nothing prices the rez of an upgrade during a run.
+//! a text a current gained (Media Blitz).
+//!
+//! **A run's inside** (§89): Interdiction's "cannot rez non-ice cards
+//! during the Runner's turn", Surveillance Sweep's "the Runner must spend
+//! credits first for each trace attempt during a run" and Government
+//! Investigations' limit on a secret spend change what the Corp's cards do
+//! inside a run, which `identities::corp_cards_on_a_run` reads; a current
+//! that moves one (`moves_a_run`) is worth that reading with it less
+//! without, on a run a turn shared between the servers the Runner runs.
 
 use super::Weights;
 use netrunner_core::cards::CardRegistry;
@@ -422,7 +428,7 @@ fn triggered(state: &GameState, registry: &CardRegistry, horizon: u32, side: Sid
     let speaks = |played: &netrunner_core::rules::PlayedOperation| texts(registry, played).any(|def| !def.triggers.is_empty());
     let (corp, runner) = (state.corp.play_area.iter().any(speaks), state.runner.in_play.iter().any(speaks));
     let blanks = blanked_identities(state, registry);
-    if !corp && !runner && blanks == [false, false] {
+    if !corp && !runner && blanks == [false, false] && !moves_a_run(state, registry) {
         return 0.0;
     }
     let life = horizon.min(CURRENT_LIFE);
@@ -480,6 +486,29 @@ fn triggered(state: &GameState, registry: &CardRegistry, horizon: u32, side: Sid
                 Side::Corp => -w.opponent_credit_weight,
             };
         }
+    }
+    // A current that changes what happens inside a run (Interdiction,
+    // Surveillance Sweep, Government Investigations): what the Corp's cards
+    // on a server do to a run on it with the currents and without, a run a
+    // turn, on the server where the current makes the most difference — of
+    // HQ, R&D and each remote with a card in its root — as a boost kept is
+    // read (`boosts_kept`): the Runner chooses where to run, and a share of
+    // every server read Interdiction at most 0.53 against its price of 0.8
+    // (§89, found in review).
+    if moves_a_run(state, registry) {
+        let bare = without_currents(&new_turn, registry);
+        let mut servers = vec![ServerId::Hq, ServerId::RnD];
+        for card in &state.corp.installed {
+            if matches!(card.server, ServerId::Remote(_)) && card.slot == InstallSlot::Root && !servers.contains(&card.server) {
+                servers.push(card.server);
+            }
+        }
+        let read = |table: &GameState, server: ServerId| -> f64 {
+            let stakes = super::read::server_stakes(table, server, registry);
+            super::identities::corp_cards_on_a_run(table, registry, server, w).worth(side, stakes, w)
+        };
+        let most = servers.iter().map(|&server| read(&new_turn, server) - read(&bare, server)).max_by(|a, b| a.abs().total_cmp(&b.abs())).unwrap_or(0.0);
+        sum += most * life;
     }
     // An identity a current blanks: what it would have printed about each
     // of the Runner's turns while the current lasts, and the steals in
@@ -554,6 +583,17 @@ fn boosts_kept(state: &GameState, registry: &CardRegistry) -> f64 {
         }
     }
     f64::from(best)
+}
+
+/// Whether a current in play changes what happens inside a run, in a word
+/// `identities::corp_cards_on_a_run` reads: the Corp's rez of a card that
+/// is not ice (Interdiction), who spends first in a trace (Surveillance
+/// Sweep), or how much a secret spend may be (Government Investigations).
+fn moves_a_run(state: &GameState, registry: &CardRegistry) -> bool {
+    use netrunner_core::dsl::Prohibition;
+    state.corp.play_area.iter().chain(&state.runner.in_play).flat_map(|played| texts(registry, played)).any(|def| {
+        def.continuous.iter().any(|effect| matches!(effect.kind, ContinuousKind::RunnerSpendsFirst | ContinuousKind::BidAtMost(_) | ContinuousKind::Cannot(Prohibition::Rez)))
+    })
 }
 
 /// Which identities — the Corp's, then the Runner's — have their
@@ -748,6 +788,76 @@ mod tests {
             install(4, "hostile_takeover", InstallSlot::Root, false),
         ];
         assert_eq!(toll(&state, &pool, 9), Some(Toll { corp_cards: 1.0, ..Toll::default() }));
+    }
+
+    /// The Corp card in a server's root, as `corp_cards_on_a_run` finds it.
+    fn in_root(server: ServerId, n: u32, card: &str, rezzed: bool) -> InstalledCard {
+        InstalledCard { card: id(card), install_id: InstallId(n), server, slot: InstallSlot::Root, rezzed, ..Default::default() }
+    }
+
+    /// Interdiction: "the Corp cannot rez non-ice cards during the Runner's
+    /// turn" — Bernice Mai's trace on a successful run, which the Corp
+    /// could rez for nothing, is taken off a run on HQ; one already rezzed
+    /// is not (§89).
+    #[test]
+    fn an_upgrade_the_corp_cannot_rez_is_taken_off_the_run() {
+        let pool = pool();
+        let w = guide();
+        let mut state = GameState::new(0);
+        state.corp.resources.credits.0 = 5;
+        state.runner.resources.credits.0 = 0;
+        runner_current(&mut state, "interdiction");
+        state.corp.installed = vec![in_root(ServerId::Hq, 1, "bernice_mai", false)];
+        // A run a turn on HQ, the server it changes: the tag a broke Runner
+        // cannot beat Trace[5] for, over four turns.
+        let taken = value(&state, &pool, Side::Runner, &w, 9);
+        assert!((taken - 4.0 * w.tag_weight).abs() < 1e-9, "{taken}");
+        state.corp.installed = vec![in_root(ServerId::Hq, 1, "bernice_mai", true)];
+        assert!(value(&state, &pool, Side::Runner, &w, 9).abs() < 1e-9, "a rezzed upgrade is not Interdiction's");
+    }
+
+    /// Government Investigations: "while secretly spending credits, players
+    /// cannot spend 2[credit]" — Snowflake's psi game, which the rig cannot
+    /// break, ends a run on HQ one time in two rather than six in nine.
+    #[test]
+    fn a_limit_on_a_secret_spend_is_the_psi_games_chance() {
+        let pool = pool();
+        let w = guide();
+        let mut state = GameState::new(0);
+        state.corp.hq = vec![id("hostile_takeover"), id("hedge_fund")];
+        state.corp.installed = vec![InstalledCard { card: id("snowflake"), install_id: InstallId(1), server: ServerId::Hq, slot: InstallSlot::Ice, rezzed: true, ..Default::default() }];
+        assert!((super::super::identities::psi_differ(&state, &pool) - 6.0 / 9.0).abs() < 1e-9);
+        runner_current(&mut state, "government_investigations");
+        assert!((super::super::identities::psi_differ(&state, &pool) - 0.5).abs() < 1e-9);
+        let stakes = super::super::read::server_stakes(&state, ServerId::Hq, &pool);
+        let kept = value(&state, &pool, Side::Runner, &w, 9);
+        assert!((kept - (6.0 / 9.0 - 0.5) * stakes * w.run_stakes_weight * 4.0).abs() < 1e-9, "{kept}");
+    }
+
+    /// Surveillance Sweep: "the Runner must spend credits first for each
+    /// trace attempt during a run" — the Corp answers the Runner's spend
+    /// with its pool, so Hunter's Trace[3], which the rig cannot break and
+    /// the Runner would beat for 3[credit], gives the tag.
+    #[test]
+    fn a_runner_who_spends_first_meets_the_corps_whole_pool() {
+        use super::super::identities::corp_cards_on_a_run;
+        let pool = pool();
+        let w = guide();
+        let mut state = GameState::new(0);
+        state.corp.resources.credits.0 = 5;
+        state.runner.resources.credits.0 = 6;
+        state.corp.installed = vec![InstalledCard { card: id("hunter"), install_id: InstallId(1), server: ServerId::Hq, slot: InstallSlot::Ice, rezzed: true, ..Default::default() }];
+        let bare = corp_cards_on_a_run(&state, &pool, ServerId::Hq, &w);
+        assert!((bare.runner + 3.0 * w.own_credit_weight).abs() < 1e-9, "the Runner beats it: {bare:?}");
+        corp_current(&mut state, "surveillance_sweep");
+        let swept = corp_cards_on_a_run(&state, &pool, ServerId::Hq, &w);
+        assert!((swept.runner + w.tag_weight).abs() < 1e-9, "the Corp outspends it: {swept:?}");
+        // To the Corp, the tag at what the Runner pays to be rid of it over
+        // the 3[credit] it would have spent, a run a turn over four turns.
+        let gained = value(&state, &pool, Side::Corp, &w, 9);
+        let expected = (w.click_weight + 2.0 * w.opponent_credit_weight - 3.0 * w.opponent_credit_weight) * 4.0;
+        assert!((gained - expected).abs() < 1e-9, "{gained} against {expected}");
+        assert!(value(&state, &pool, Side::Runner, &w, 9) < 0.0);
     }
 
     /// Hacktivist Meeting's card out of HQ is a click to both chairs: at

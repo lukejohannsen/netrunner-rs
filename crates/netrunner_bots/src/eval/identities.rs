@@ -395,7 +395,7 @@ fn on_the_next_run(state: &GameState, registry: &CardRegistry, currents: bool) -
 /// server, play a Psi Game" whose differing bids end the run. Each bid is
 /// 0, 1 or 2 credits (CR 10.14.6b), and a bid neither side can read is
 /// one of the three at a third each, so two bids differ six times in
-/// nine (`PSI_BIDS_DIFFER`); two such games deny a breach unless both
+/// nine (`psi_differ`); two such games deny a breach unless both
 /// match.
 ///
 /// **Why.** §58 heard Hyoubu's psi game and priced nothing for it,
@@ -408,25 +408,228 @@ pub(super) fn breach_denied(state: &GameState, registry: &CardRegistry, server: 
         for trigger in def.triggers.iter().filter(|trigger| trigger.trigger == Trigger::OnSuccessfulRun && trigger.subject != Some(Subject::This)) {
             let at = At { server, accesses: 1, accessing: None, runner_credits: state.runner.resources.credits.0, whose: None, card_type: None };
             if admits(state, trigger, &at, id, handle) {
-                kept *= trigger.effects.iter().map(|effect| 1.0 - denies(effect)).product::<f64>();
+                kept *= trigger.effects.iter().map(|effect| 1.0 - denies(state, registry, effect)).product::<f64>();
             }
         }
     }
     1.0 - kept
 }
 
-/// Two psi bids of 0, 1 or 2 credits, each a third likely, differ in six
-/// of nine pairs.
-const PSI_BIDS_DIFFER: f64 = 6.0 / 9.0;
+/// The chance two psi bids differ: each bid is one of 0, 1 or 2 credits
+/// (CR 10.14.6b), no more than the engine's limit on what that player may
+/// secretly spend (`continuous::bid_limit`, Government Investigations'
+/// "players cannot spend 2[credit]"), and a bid neither side can read is
+/// any of its choices alike — so two bids of 0 to 2 differ six times in
+/// nine and two of 0 to 1 twice in four (Phase 5 §89). What a player
+/// holds is not read: a broke Corp still bids, the cheaper direction.
+pub(super) fn psi_differ(state: &GameState, registry: &CardRegistry) -> f64 {
+    let most = |side: Side| f64::from(netrunner_core::rules::continuous::bid_limit(state, registry, side).unwrap_or(2).min(2));
+    let (corp, runner) = (most(Side::Corp), most(Side::Runner));
+    1.0 - (corp.min(runner) + 1.0) / ((corp + 1.0) * (runner + 1.0))
+}
 
 /// The chance `effect` ends the run it resolves in: a psi game whose
-/// differing bids end it, at `PSI_BIDS_DIFFER`.
-fn denies(effect: &Effect) -> f64 {
+/// differing bids end it, at `psi_differ`.
+fn denies(state: &GameState, registry: &CardRegistry, effect: &Effect) -> f64 {
     let ends = |effect: &Effect| matches!(effect, Effect::EndTheRun) || matches!(effect, Effect::Sequence(effects) if effects.iter().any(|e| matches!(e, Effect::EndTheRun)));
     match effect {
-        Effect::PsiGame { on_differ, .. } if ends(on_differ) => PSI_BIDS_DIFFER,
-        Effect::Sequence(effects) => 1.0 - effects.iter().map(|effect| 1.0 - denies(effect)).product::<f64>(),
+        Effect::PsiGame { on_differ, guess: None, .. } if ends(on_differ) => psi_differ(state, registry),
+        Effect::Sequence(effects) => 1.0 - effects.iter().map(|effect| 1.0 - denies(state, registry, effect)).product::<f64>(),
         _ => 0.0,
+    }
+}
+
+/// What the Corp's cards on a server do to one run the Runner makes on
+/// it, at the evaluator's rates: what it pays each side, and the chance
+/// the run ends before its breach (Phase 5 §89).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(super) struct RunRead {
+    /// Worth to the Runner, at `Pays::to_runner` and a point of damage at
+    /// a trap's rate.
+    pub runner: f64,
+    /// Worth to the Corp, at `Pays::to_corp`.
+    pub corp: f64,
+    /// The chance the run is ended.
+    pub ends: f64,
+}
+
+impl RunRead {
+    fn and(self, other: RunRead) -> RunRead {
+        RunRead { runner: self.runner + other.runner, corp: self.corp + other.corp, ends: 1.0 - (1.0 - self.ends) * (1.0 - other.ends) }
+    }
+
+    fn mix(self, chance: f64, other: RunRead) -> RunRead {
+        RunRead {
+            runner: self.runner * chance + other.runner * (1.0 - chance),
+            corp: self.corp * chance + other.corp * (1.0 - chance),
+            ends: self.ends * chance + other.ends * (1.0 - chance),
+        }
+    }
+
+    /// What the run is worth to `side`: its pays, and the breach it loses
+    /// at the server's stakes (`read::server_stakes`, at
+    /// `run_stakes_weight`, as a lockdown that denies one is read).
+    pub fn worth(self, side: Side, stakes: f64, w: &Weights) -> f64 {
+        let lost = self.ends * stakes * w.run_stakes_weight;
+        match side {
+            Side::Runner => self.runner - lost,
+            Side::Corp => self.corp + lost,
+        }
+    }
+}
+
+/// What the Corp's cards print about one run on `server`, read inside the
+/// run as no other reading is (Phase 5 §89): the cards in the server's
+/// root that are rezzed, or that the Corp could rez during the Runner's
+/// turn — it may and it can afford the printed price — at the run's
+/// start, its approach to the server, its passing the last ice and its
+/// success; and the subroutines of each rezzed piece of ice protecting it
+/// that no card of the rig breaks, which resolve; and what the identities
+/// print about the run's start, its approach and its success. A psi game is its
+/// chance (`psi_differ`), a trace its payer's cheaper side as `paid`
+/// reads one, and the Runner spends first where the engine says it must
+/// (`continuous::runner_spends_first`, Surveillance Sweep), so the Corp
+/// answers the Runner's spend with all it has.
+///
+/// **Why.** Interdiction's "the Corp cannot rez non-ice cards during the
+/// Runner's turn", Surveillance Sweep's "the Runner must spend credits
+/// first for each trace attempt during a run" and Government
+/// Investigations' limit on a secret spend are about what happens inside
+/// a run, which no reading had a word for: the planner prices a run as a
+/// leaf at its start, and a run's own encounters are one ply each, so the
+/// three were worth nothing to the bot that holds them and were never
+/// played (§87, §88). This reading is asked by the currents only, as the
+/// difference they make (`currents::triggered`); a run's own price is
+/// unchanged.
+///
+/// `state` is read as the Runner's turn with a run on `server` under way,
+/// so a "while" about either holds as it will. A paid ability (Marcus
+/// Batty's) and an access's moments are not read, the cheaper direction.
+pub(super) fn corp_cards_on_a_run(state: &GameState, registry: &CardRegistry, server: ServerId, w: &Weights) -> RunRead {
+    use netrunner_core::dsl::Prohibition;
+    use netrunner_core::rules::{continuous, GamePhase, InstallSlot, RunState};
+    let state = &GameState { phase: GamePhase::Action(Side::Runner), active_run: Some(RunState { server, ..Default::default() }), ..state.clone() };
+    let credits = state.runner.resources.credits.0;
+    let at = At { server, accesses: 1, accessing: None, runner_credits: credits, whose: None, card_type: None };
+    let iced = state.corp.installed.iter().any(|card| card.server == server && card.slot == InstallSlot::Ice);
+    let mut read = RunRead::default();
+    for installed in state.corp.installed.iter().filter(|card| card.server == server) {
+        let Some(def) = registry.get(&installed.card) else { continue };
+        let ctx = ResolutionContext::for_card(Some(&installed.card));
+        if installed.slot == InstallSlot::Ice {
+            // A rezzed piece the rig cannot break resolves its subroutines.
+            if !installed.rezzed {
+                continue;
+            }
+            let Some(piece) = super::read::as_first_met(installed, def) else { continue };
+            if state.runner.rig.iter().any(|card| super::read::break_cost(state, card, &piece, registry, 0).is_some()) {
+                continue;
+            }
+            for subroutine in &def.subroutines {
+                read = read.and(outcome(state, registry, &ctx, &subroutine.effect, &at, w));
+            }
+            continue;
+        }
+        if !installed.rezzed {
+            let rezzable = def.card_type != CardType::Agenda
+                && !continuous::cannot_install(state, registry, Prohibition::Rez, installed.install_id)
+                && i64::from(def.cost) + i64::from(continuous::rez_cost_delta(state, registry, installed.install_id)) <= i64::from(state.corp.resources.credits.0);
+            if !rezzable {
+                continue;
+            }
+        }
+        // The run's own moments, and an access of the card itself: a
+        // successful run on the server accesses every card in its root
+        // (Intake's "when the Runner accesses this upgrade").
+        let moments = [Trigger::OnRunStart, Trigger::OnApproachServer, Trigger::OnIcePassed, Trigger::OnSuccessfulRun, Trigger::OnAccessed];
+        for trigger in def.triggers.iter().filter(|trigger| moments.contains(&trigger.trigger)) {
+            // "This server" is the server the card is in; any other `when`
+            // is about the run's server and the ice protecting it.
+            if trigger.trigger == Trigger::OnAccessed && (trigger.subject != Some(Subject::This) || installed.slot != InstallSlot::Root) {
+                continue;
+            }
+            let admitted = trigger.subject == Some(Subject::This) || trigger.when.as_ref().is_none_or(|when| on_a_run(state, when, &at, iced, &installed.card, Some(installed.install_id)));
+            if !admitted || (trigger.first_each_turn && spent(state, trigger)) {
+                continue;
+            }
+            if let Some(requirement) = &trigger.requirement
+                && !met(state, registry, def.side, &ctx, requirement, &at)
+            {
+                continue;
+            }
+            for effect in &trigger.effects {
+                read = read.and(outcome(state, registry, &ctx, effect, &at, w));
+            }
+        }
+    }
+    // What the identities print about the run. A lockdown is left out: it
+    // lasts one turn, not a current's life, and `corp::breach_denial`
+    // already reads Hyoubu Precog Manifold's psi game at the live
+    // `psi_differ` (found in review); a current is the caller's.
+    for (id, handle) in identities(state, registry) {
+        let Some(def) = registry.get(id) else { continue };
+        let ctx = ResolutionContext::for_card(Some(id));
+        let moments = [Trigger::OnRunStart, Trigger::OnApproachServer, Trigger::OnSuccessfulRun];
+        for trigger in def.triggers.iter().filter(|trigger| moments.contains(&trigger.trigger) && trigger.subject != Some(Subject::This)) {
+            if !trigger.when.as_ref().is_none_or(|when| on_a_run(state, when, &at, iced, id, handle)) || (trigger.first_each_turn && spent(state, trigger)) {
+                continue;
+            }
+            if let Some(requirement) = &trigger.requirement
+                && !met(state, registry, def.side, &ctx, requirement, &at)
+            {
+                continue;
+            }
+            for effect in &trigger.effects {
+                read = read.and(outcome(state, registry, &ctx, effect, &at, w));
+            }
+        }
+    }
+    read
+}
+
+/// `admits_filter` for a moment inside a run on `at.server`: the ice
+/// protecting it is met when there is any (Caprice Nisei's "passes all of
+/// the ice protecting this server").
+fn on_a_run(state: &GameState, when: &EventFilter, at: &At, iced: bool, card: &CardId, handle: Option<InstallId>) -> bool {
+    match when {
+        EventFilter::Ice(_) | EventFilter::ProtectingThisServer | EventFilter::InOrProtectingThisServer | EventFilter::ProtectedByIce => iced,
+        EventFilter::All(parts) => parts.iter().all(|part| on_a_run(state, part, at, iced, card, handle)),
+        other => admits_filter(state, other, at, card, handle),
+    }
+}
+
+/// What one effect of a Corp card does inside a run: an end of the run, a
+/// psi game at its chance, a trace at its payer's cheaper side, and
+/// anything else what `paid` reads it to pay.
+fn outcome(state: &GameState, registry: &CardRegistry, ctx: &ResolutionContext<'_>, effect: &Effect, at: &At, w: &Weights) -> RunRead {
+    match effect {
+        Effect::EndTheRun => RunRead { ends: 1.0, ..RunRead::default() },
+        Effect::Sequence(effects) => effects.iter().fold(RunRead::default(), |read, effect| read.and(outcome(state, registry, ctx, effect, at, w))),
+        Effect::PsiGame { on_match, on_differ, guess: None } => {
+            outcome(state, registry, ctx, on_differ, at, w).mix(psi_differ(state, registry), outcome(state, registry, ctx, on_match, at, w))
+        }
+        // As `paid` reads a trace, with the Corp's whole pool added to the
+        // base when the Runner must spend first: the Corp answers a spend
+        // it has seen.
+        Effect::Trace { base: Amount::Fixed(base), on_success, on_failure } => {
+            let failed = on_failure.as_deref().map(|effect| outcome(state, registry, ctx, effect, at, w)).unwrap_or_default();
+            let raised = if netrunner_core::rules::continuous::runner_spends_first(state, registry) { state.corp.resources.credits.0 } else { 0 };
+            let short = (base + raised).saturating_sub(netrunner_core::rules::continuous::trace_link(state, registry));
+            if short == 0 {
+                return failed;
+            }
+            let succeeded = outcome(state, registry, ctx, on_success, at, w);
+            if short > at.runner_credits {
+                return succeeded;
+            }
+            let stakes = super::read::server_stakes(state, at.server, registry);
+            let beaten = RunRead { runner: failed.runner - f64::from(short) * w.own_credit_weight, corp: failed.corp + f64::from(short) * w.opponent_credit_weight, ends: failed.ends };
+            if beaten.worth(Side::Runner, stakes, w) >= succeeded.worth(Side::Runner, stakes, w) { beaten } else { succeeded }
+        }
+        other => {
+            let pays = paid(state, registry, Side::Corp, ctx, other, at);
+            RunRead { runner: pays.to_runner(w) - f64::from(pays.damage - pays.core_damage) * w.known_trap_damage_weight, corp: pays.to_corp(w), ends: 0.0 }
+        }
     }
 }
 

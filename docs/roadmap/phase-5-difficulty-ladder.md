@@ -36,12 +36,13 @@ share on pinned binaries, the same games paired by seed, and by `diag precepts`.
   November 2026** (every card NetrunnerDB lists is built, #802); "reachable" was measured on 13 November
   2026 (ffg-card-pool.md, "Bot debts"): over the whole pool's Sweep-deck pass on seeds 2 and 3 the planner
   never uses 138 cards the random seats do, no current on either chair among them, and 35 cards are in no deck.
-- **The currents, stage 4** (§83 stage 1, §85 stage 2, §87 stage 3, §88; ffg-card-pool.md, "Bot debts"): of the 23
-  on the blind list, ten are still never or rarely played after §88. Three need a reading no bot has: Interdiction
-  (the Corp's rez of an upgrade during a run), Surveillance Sweep and Government Investigations (a trace or a psi
-  game inside an encounter). Five are read and pay only on boards the Sweep decks rarely deal: System Seizure,
-  Itinerant Protesters, Traffic Jam, Cerebral Static and Media Blitz. Two are read below their own price on any
-  board: Corporate Scandal and System Outage (listed under "no reading" before §88; it has one, and it is small).
+- **The currents, stage 4** (§83 stage 1, §85 stage 2, §87 stage 3, §88, §89; ffg-card-pool.md, "Bot debts"): of the
+  23 on the blind list, ten are still never or rarely played after §89, and every one now has a reading. Eight
+  pay only on boards the Sweep decks rarely deal: System Seizure, Itinerant Protesters, Traffic Jam, Cerebral
+  Static, Media Blitz, and the three a run's inside moves (§89: Interdiction 1 → 2 a seed; Surveillance Sweep and
+  Government Investigations still 0, their decks rarely meeting an unbreakable trace or a psi game). Two are read
+  below their own price on any board: Corporate Scandal and System Outage. Open: whether to give them decks that
+  deal those boards, or to accept them as rare.
 - **`LevelKind::{Mcts, Puct}` stay in the code** until a search beats the planner on either chair (§24, §25
   Stage 8); a sixth rung on either chair would need a stronger `elite`, not a handicap (§22).
 
@@ -118,6 +119,7 @@ share on pinned binaries, the same games paired by seed, and by `diag precepts`.
 - **§84** — The seed-6 stack overflow §83 found was the engine's payment search, not the planner's: a pool question re-asked over an answer it would not take, with every further answer appended behind it, recursed without end; an answer the replayed question will not take is now refused, as every other payment answer is, and the pass plays through (`claude/project-thread-1r44gq`, 1 December 2026).
 - **§87** — The currents, stage 3: a Runner's event, a Runner current's steal, a blanked identity, a current's damage and a boost kept for the run are read — Defective Brainchips 0 → 29 / 0 → 29, Another Day, Another Paycheck 0 → 17 / 0 → 11, Rolling Brownout 0 → 8 / 0 → 11 over two seeds of the 16 decks holding the unplayed currents, four more off zero on one, Corp wins z +0.96 / −0.76; Paper Trail's §86 drop is its deck playing its trace operations, a ready one scored on every seed (`claude/project-thread-bxo5hd`, 5 December 2026).
 - **§88** — A card out of HQ is a click to either chair: Hacktivist Meeting 0 → 2 / 0 → 4 over two seeds of its deck, Corp wins z +0.45 / +0.58 (`claude/project-thread-bxo5hd`, 5 December 2026).
+- **§89** — A run's inside is read for the currents that change it (upgrade rezzes, unbroken subroutines, psi odds, who spends first in a trace): Interdiction 1 → 2 on two seeds of its decks, Surveillance Sweep and Government Investigations read and still unplayed; Corp wins z 0.00 / +1.00 (`claude/project-thread-bxo5hd`, 6 December 2026).
 - **§86** — The Runner's bid in a trace the Corp's line starts is answered its worst way for the Corp, and a current's "or scored" is read on the agendas installed (Kill Switch): 4 → 90 uses over five seeds of the 33 games that deal it, Corp wins 75 → 71 of 165 (15 games to the Corp, 19 to the Runner, z −0.69); on one seed of six other trace decks SEA Source 0 → 7 and five more operations off zero, Corp wins 66 → 75 of 198 (z +1.31) (`claude/project-thread-f7sooi`, 5 December 2026).
 - **§85** — A trace is priced, and a Corp current's triggers are read over its life (stage 2 of the currents): Manhunt 0 → 35, Death and Taxes 0 → 40, Housekeeping 0 → 17, Paywall Implementation 16 → 30 (moved from the lockdown reading) and Kill Switch 0 → 1 over two seeds, Corp wins 121 → 117 of 396 (18 games to the Corp, 22 to the Runner, z −0.63); the seed-6 pass of §84 plays through (`claude/project-thread-cy296j`, 2 December 2026).
 - **§56** — A rider that resolves some of its options is read as the chooser's best of them: Bahia Bands' "if successful, resolve 2 of the following" is a `ResolveSomeOf` the rider tally had no arm for, so the run read as a plain run 2[c] and a click dearer and the planner had it legal on 172 Runner turns of 48 games of its decks and played it 0 times; now the tally takes the chooser's best `count` options (the draw and the discounted install, read as two cards, a click and a credit) and the leaf pays a rider's clicks, so the planner plays it 25 times (Corp wins 25 → 23); on the full seed-2 pass 0 → 40 (random 17), the strict blind list eleven cards to five — Wildcat Strike, Cacophony and DreamNet left on the Runner side, four more installed through its rider's own choice and still owed a reading, and the self-pairing +0.005 / −0.021 / −0.008 on three seeds (pooled z −2.18, past the band toward the Runner), every discordant game in its two decks (`feat/a-rider-that-resolves-some-of-its-options`, 8 October 2026).
