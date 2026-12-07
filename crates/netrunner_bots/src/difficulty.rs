@@ -105,7 +105,7 @@ pub enum Level {
     /// mistakes stop being the only ones on the table.
     Apprentice,
     /// The planner, throwing away about one decision in ten as the Corp
-    /// and one in three as the Runner.
+    /// and one in five as the Runner.
     Operator,
     /// The planner with a rare blunder: a real opponent with a visible
     /// crack in it.
@@ -250,9 +250,24 @@ impl Level {
             // +0.107, every one a rise on each seed at 2.6 sd or more, all
             // within 0.05 of even — with exactly the ten cells whose Runner
             // is `novice` or `elite` byte-identical between the two runs.
-            (Level::Apprentice, Side::Runner) => (LevelKind::Planner, 0, 1, 0.45),
-            (Level::Operator, Side::Runner) => (LevelKind::Planner, 0, 1, 0.25),
-            (Level::Veteran, Side::Runner) => (LevelKind::Planner, 0, 1, 0.10),
+            //
+            // **Re-spaced again after Phase 5 §89** (§90, 7 December 2026):
+            // two months of bot changes had bunched the bottom again —
+            // against the elite Corp, 384 games a rung on seeds 1 / 2, the
+            // five scored 0.036 / 0.070 / 0.143 / 0.323 / 0.456 and 0.036 /
+            // 0.070 / 0.185 / 0.297 / 0.398, steps of +0.034, +0.094,
+            // +0.146, +0.117 on the mean curve. Interpolating that curve
+            // for four even steps of 0.098 gives 0.31 / 0.18 / 0.085;
+            // re-measured on the same seeds, 0.036 / 0.146 / 0.185 / 0.312
+            // / 0.456 and 0.036 / 0.138 / 0.234 / 0.339 / 0.398 — steps of
+            // +0.105, +0.068, +0.116, +0.102 on the mean curve, every one a
+            // rise on each seed, the smallest (`apprentice → operator` on
+            // seed 1, `veteran → elite` on seed 2) at 1.5 and 1.7 sd and
+            // on different steps, so neither is a step the handicap
+            // flattened.
+            (Level::Apprentice, Side::Runner) => (LevelKind::Planner, 0, 1, 0.31),
+            (Level::Operator, Side::Runner) => (LevelKind::Planner, 0, 1, 0.18),
+            (Level::Veteran, Side::Runner) => (LevelKind::Planner, 0, 1, 0.085),
             (Level::Elite, Side::Runner) => (LevelKind::Planner, 0, 1, 0.0),
         };
         LevelSpec { level: self, side, kind, simulations, samples, epsilon, style: Style::BALANCED }

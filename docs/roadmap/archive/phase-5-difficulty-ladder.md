@@ -4190,3 +4190,16 @@ Leech's count is mostly counters spent in encounters, which `used` counts with i
 
 **Verified.** Three tests in `eval::currents`: Interdiction takes an unrezzed Bernice Mai's tag off a run on HQ and leaves a rezzed one; Government Investigations is Snowflake's psi game at one in two; Surveillance Sweep makes Hunter's Trace[3] a tag where the Runner beat it for 3[credit]. `cargo test` and clippy over `netrunner_bots` and `netrunner_core`; the workspace on CI.
 
+## 90. The Runner's rungs are re-spaced: ε 0.31 / 0.18 / 0.085 — DONE (`claude/project-thread-bxo5hd`, 7 December 2026)
+
+**The ask.** §47 found the Runner's steps uneven after §44 and deferred the re-spacing until the pool was complete and reachable, so the rungs would move once, at the end (decided 7 October 2026). The pool was complete on 5 November 2026 and the currents' blind list had a reading for every card after §89, and the person asked (6 December 2026) to move on to re-spacing the Runner's difficulty.
+
+**Measured before.** Pinned release binaries of `main` at `9f9f124`, each Runner rung against `level:elite` as the Corp, 384 games a cell on seeds 1 and 2, every seat in its deck's style (`bench --bots level:novice,level:apprentice,level:operator,level:veteran,level:elite --pairing level:elite/level:<rung> --games 384 --deck-styles --seed N`). The five scored 0.036 / 0.070 / 0.143 / 0.323 / 0.456 and 0.036 / 0.070 / 0.185 / 0.297 / 0.398 — on the mean curve (ε 1.0 → 0.036, 0.45 → 0.070, 0.25 → 0.164, 0.10 → 0.310, 0 → 0.427) steps of +0.034, +0.094, +0.146, +0.117. The bottom had bunched again, as it had for the first cut in §25 Stage 8: two months of bot changes had made the planner's curve steeper near zero, and `novice → apprentice` was a rise of 2.1 sd on each seed. §47's own reading (ε ≈ 0.37 / 0.21 / 0.12) was taken two months of bot changes earlier and was not used.
+
+**Chosen.** Four even steps of 0.098 on the mean curve, interpolated linearly between its measured points: 0.134 at ε 0.31, 0.232 at ε 0.18, 0.329 at ε 0.085. The Corp's handicaps are unchanged and its column was not re-taken.
+
+**Measured after**, on a binary of this branch, `novice` and `elite` unchanged and their cells the before run's: 0.036 / 0.146 / 0.185 / 0.312 / 0.456 and 0.036 / 0.138 / 0.234 / 0.339 / 0.398 — steps of +0.109, +0.039, +0.128, +0.143 (seed 1) and +0.102, +0.096, +0.104, +0.060 (seed 2), +0.105, +0.068, +0.116, +0.102 on the mean, every step within 0.03 of even. Every step is a rise on each seed; the two smallest, `apprentice → operator` on seed 1 (1.5 sd) and `veteran → elite` on seed 2 (1.7 sd), are on different steps and each is 3.4 sd or more on the other seed, so neither is a step the handicaps flattened. A pairing cost 19–31 minutes at four threads on the cloud box.
+
+**What a person sees.** The start screen's description reads off the spec: the Runner's apprentice throws away about 3 decisions in 10 where it was 4 or 5, the operator about 2 in 10, the veteran about one in 12.
+
+**Verified.** `cargo test -p netrunner_bots --lib difficulty` (the ladder's order and descriptions); the workspace on CI.
