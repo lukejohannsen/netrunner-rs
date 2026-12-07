@@ -16,9 +16,9 @@ anywhere.
 
 ---
 
-**Where it stands (30 September 2026).** Five rungs per chair, every rung the turn planner at a
+**Where it stands (7 December 2026).** Five rungs per chair, every rung the turn planner at a
 measured handicap (`Level::spec`: `epsilon` 1.0 / 0.22 / 0.11 / 0.05 / 0.0 for the Corp and
-1.0 / 0.45 / 0.25 / 0.10 / 0.0 for the Runner, over the deck's style), spaced by measurement at
+1.0 / 0.31 / 0.18 / 0.085 / 0.0 for the Runner since §90, over the deck's style), spaced by measurement at
 384 games a cell on two seeds, and the one-ply reference deleted (§25 Stage 8). §1–§27 are closed
 and their record is in [the archive](archive/phase-5-difficulty-ladder.md); what a bot session
 needs of it is in [Reference](#reference) below. **A bot change is measured as both chairs' win
@@ -26,16 +26,6 @@ share on pinned binaries, the same games paired by seed, and by `diag precepts`.
 
 ## Open
 
-- **The Runner's ladder is owed a re-spacing** (§47): re-taken after §44, the Corp's steps are still
-  even but the Runner's are not — `operator → veteran` +0.146 / +0.190, `veteran → elite` +0.096 /
-  +0.057 (1.6 sd on seed 2). Each seed's curve puts even steps at Runner ε ≈ 0.37 / 0.21 / 0.12 in
-  place of 0.45 / 0.25 / 0.10; set them and re-take the Runner's square on both seeds. **Deferred
-  until the card pool is complete and every card reachable** (decided 7 October 2026): the rungs
-  move with every bot change, and the bots will be adjusted again once the pool is in, so the
-  square is re-taken once, at the end, not after each change. **The pool has been complete since 5
-  November 2026** (every card NetrunnerDB lists is built, #802); "reachable" was measured on 13 November
-  2026 (ffg-card-pool.md, "Bot debts"): over the whole pool's Sweep-deck pass on seeds 2 and 3 the planner
-  never uses 138 cards the random seats do, no current on either chair among them, and 35 cards are in no deck.
 - **The currents, stage 4** (§83 stage 1, §85 stage 2, §87 stage 3, §88, §89; ffg-card-pool.md, "Bot debts"): of the
   23 on the blind list, ten are still never or rarely played after §89, and every one now has a reading. Eight
   pay only on boards the Sweep decks rarely deal: System Seizure, Itinerant Protesters, Traffic Jam, Cerebral
@@ -120,6 +110,7 @@ share on pinned binaries, the same games paired by seed, and by `diag precepts`.
 - **§87** — The currents, stage 3: a Runner's event, a Runner current's steal, a blanked identity, a current's damage and a boost kept for the run are read — Defective Brainchips 0 → 29 / 0 → 29, Another Day, Another Paycheck 0 → 17 / 0 → 11, Rolling Brownout 0 → 8 / 0 → 11 over two seeds of the 16 decks holding the unplayed currents, four more off zero on one, Corp wins z +0.96 / −0.76; Paper Trail's §86 drop is its deck playing its trace operations, a ready one scored on every seed (`claude/project-thread-bxo5hd`, 5 December 2026).
 - **§88** — A card out of HQ is a click to either chair: Hacktivist Meeting 0 → 2 / 0 → 4 over two seeds of its deck, Corp wins z +0.45 / +0.58 (`claude/project-thread-bxo5hd`, 5 December 2026).
 - **§89** — A run's inside is read for the currents that change it (upgrade rezzes, unbroken subroutines, psi odds, who spends first in a trace): Interdiction 1 → 2 on two seeds of its decks, Surveillance Sweep and Government Investigations read and still unplayed; Corp wins z 0.00 / +1.00 (`claude/project-thread-bxo5hd`, 6 December 2026).
+- **§90** — The Runner's rungs re-spaced, §47's debt: against the elite Corp the five had bunched at the bottom again (steps +0.034 / +0.094 / +0.146 / +0.117 on the mean of two seeds), and Runner ε 0.45 / 0.25 / 0.10 → 0.31 / 0.18 / 0.085 makes them +0.105 / +0.068 / +0.116 / +0.102, every step a rise on each seed (`claude/project-thread-bxo5hd`, 7 December 2026).
 - **§86** — The Runner's bid in a trace the Corp's line starts is answered its worst way for the Corp, and a current's "or scored" is read on the agendas installed (Kill Switch): 4 → 90 uses over five seeds of the 33 games that deal it, Corp wins 75 → 71 of 165 (15 games to the Corp, 19 to the Runner, z −0.69); on one seed of six other trace decks SEA Source 0 → 7 and five more operations off zero, Corp wins 66 → 75 of 198 (z +1.31) (`claude/project-thread-f7sooi`, 5 December 2026).
 - **§85** — A trace is priced, and a Corp current's triggers are read over its life (stage 2 of the currents): Manhunt 0 → 35, Death and Taxes 0 → 40, Housekeeping 0 → 17, Paywall Implementation 16 → 30 (moved from the lockdown reading) and Kill Switch 0 → 1 over two seeds, Corp wins 121 → 117 of 396 (18 games to the Corp, 22 to the Runner, z −0.63); the seed-6 pass of §84 plays through (`claude/project-thread-cy296j`, 2 December 2026).
 - **§56** — A rider that resolves some of its options is read as the chooser's best of them: Bahia Bands' "if successful, resolve 2 of the following" is a `ResolveSomeOf` the rider tally had no arm for, so the run read as a plain run 2[c] and a click dearer and the planner had it legal on 172 Runner turns of 48 games of its decks and played it 0 times; now the tally takes the chooser's best `count` options (the draw and the discounted install, read as two cards, a click and a credit) and the leaf pays a rider's clicks, so the planner plays it 25 times (Corp wins 25 → 23); on the full seed-2 pass 0 → 40 (random 17), the strict blind list eleven cards to five — Wildcat Strike, Cacophony and DreamNet left on the Runner side, four more installed through its rider's own choice and still owed a reading, and the self-pairing +0.005 / −0.021 / −0.008 on three seeds (pooled z −2.18, past the band toward the Runner), every discordant game in its two decks (`feat/a-rider-that-resolves-some-of-its-options`, 8 October 2026).
@@ -475,10 +466,29 @@ Corp profile the fort", then let one ply be the top. What remains of §4 is
 (a), which this table already answers for the Corp: it is spaced by
 measurement, like the Runner's.
 
+### The Runner's ladder after §89 (§90)
+
+The latest Runner table, taken on `main` at `9f9f124` (before) and this branch (after), 7 December 2026:
+each rung as the Runner against `level:elite` as the Corp, 384 games a cell, every seat in its deck's
+style (`bench --bots level:novice,…,level:elite --pairing level:elite/level:<rung> --games 384
+--deck-styles --seed N`). `novice` and `elite` did not change, so their cells are the before run's. The
+Corp's column was not re-taken; §47's is below.
+
+| rung | before, seed 1 / 2 | after, seed 1 / 2 | Runner `epsilon` before → after |
+|---|---|---|---|
+| novice | 0.036 / 0.036 | — | 1.00 |
+| apprentice | 0.070 / 0.070 | 0.146 / 0.138 | 0.45 → 0.31 |
+| operator | 0.143 / 0.185 | 0.185 / 0.234 | 0.25 → 0.18 |
+| veteran | 0.323 / 0.297 | 0.312 / 0.339 | 0.10 → 0.085 |
+| elite | 0.456 / 0.398 | — | 0.00 |
+
+On the mean curve the steps were +0.034 / +0.094 / +0.146 / +0.117 and are +0.105 / +0.068 / +0.116 /
++0.102, all within 0.03 of the even 0.098. A pairing costs 19–31 minutes at four threads.
+
 ### The ladders after §44 (§47)
 
 The latest tables, taken as Stage 8's were (below) on `main` at `0a1cb81`, 6 October 2026; reports
-under `target/coverage/ladder44/`. The Corp's steps are even; the Runner's are owed a re-spacing (Open).
+under `target/coverage/ladder44/`. The Corp's steps are even; the Runner's were re-spaced in §90, above.
 
 | rung | Corp, seed 1 / 2 | Runner, seed 1 / 2 | `epsilon` (Corp / Runner) |
 |---|---|---|---|
