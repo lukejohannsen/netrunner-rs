@@ -121,7 +121,7 @@ pub(crate) fn corp<'a>(state: &'a GameState, registry: &'a CardRegistry) -> impl
 
 /// Whether `side`'s identity has its abilities: there is one, and no
 /// lingering effect (Direct Access) or current (Employee Strike, Cerebral
-/// Static) takes them. The question [`corp`] and [`runner`] put before an
+/// Static) takes them. The question `corp` and `runner` put before an
 /// identity is asked for anything, public for the bots, which read what an
 /// identity prints at moments the planned line does not reach
 /// (`netrunner_bots::eval::identities`) and had read a blanked one as if
