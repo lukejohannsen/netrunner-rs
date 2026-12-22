@@ -254,6 +254,16 @@ fn split_counters<'a>(pooled: u32, rig: impl Iterator<Item = (&'a CardId, u32)>,
     })
 }
 
+/// The state `action` leads to, or `None` where the engine refuses it.
+/// Its own function so the engine's `Result` and the tuple it carries,
+/// each the size of a `GameState`, are a frame of their own: at every one
+/// of `Search::step`'s four applications they had a slot in its
+/// unoptimised frame, 674,995 bytes in all, past clippy's
+/// `large_unopt_stack_frames` threshold of 512,000 (rustc 1.102.0-beta.1).
+fn applied(state: &GameState, registry: &CardRegistry, action: PlayerAction) -> Option<GameState> {
+    apply_action(state, registry, action).ok().map(|(next, _)| next)
+}
+
 /// Whether `state` is still in the encounter with `ice`, and if so
 /// whether anything is left to break.
 fn pending_on(state: &GameState, ice: InstallId) -> Option<bool> {
@@ -348,13 +358,13 @@ impl Search<'_> {
     /// and the question is put to the person for real when they carry the
     /// route out, where `AutoBreak::next` waits for their answer.
     fn step(&self, state: &GameState, ability_index: usize) -> Option<GameState> {
-        let (mut next, _) = apply_action(state, self.registry, self.action(ability_index)).ok()?;
+        let mut next = applied(state, self.registry, self.action(ability_index))?;
         while let Some(question) = next.pending_payment.as_ref().map(|payment| payment.question.clone()) {
             // An answer is legal only if the step can be completed after
             // it, so the first that applies is one the person could give.
             // No breaker in the pool pays with cards, but an answer is an
             // answer: a card question takes its first card the same way.
-            next = question.answers().into_iter().find_map(|value| apply_action(&next, self.registry, question.action_for(value)).ok())?.0;
+            next = question.answers().into_iter().find_map(|value| applied(&next, self.registry, question.action_for(value)))?;
         }
         // **A break the Corp could prevent is passed through, to see the
         // route.** Tyr's Hand makes a break on bioroid ice an imminent
@@ -367,16 +377,14 @@ impl Search<'_> {
         let mut passes = 0;
         while next.pending_prevention.is_some() && next.pending_decision.is_none() && passes < 4 {
             let side = next.paid_ability_window.as_ref().map(|window| window.active_priority)?;
-            next = apply_action(&next, self.registry, PlayerAction::PassPriority { side }).ok()?.0;
+            next = applied(&next, self.registry, PlayerAction::PassPriority { side })?;
             passes += 1;
         }
         if pending_on(&next, self.ice) != Some(true) {
             return Some(next);
         }
         match next.paid_ability_window.as_ref().map(|window| window.active_priority) {
-            Some(Side::Corp) => apply_action(&next, self.registry, PlayerAction::PassPriority { side: Side::Corp })
-                .ok()
-                .map(|(passed, _)| passed),
+            Some(Side::Corp) => applied(&next, self.registry, PlayerAction::PassPriority { side: Side::Corp }),
             _ => Some(next),
         }
     }

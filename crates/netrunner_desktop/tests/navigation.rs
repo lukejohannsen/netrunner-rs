@@ -1190,7 +1190,7 @@ fn the_strategy_guide_turns_its_pages_reads_its_cards_and_leads_back_to_learn() 
     let pill = find::<ChapterButton>(&mut app, |b| b.0 == corp).unwrap();
     tap(&mut app, pill);
     let shown = lines(&mut app);
-    assert!(shown.contains(&"Playing the Corp".to_string()), "{shown:?}");
+    assert!(shown.iter().any(|i| i == "Playing the Corp"), "{shown:?}");
     assert!(!shown.contains(&guide.chapters[0].title), "one chapter at a time: {shown:?}");
 
     let (card, id) = app.world_mut().query::<(Entity, &GuideCard)>().iter(app.world()).map(|(e, c)| (e, c.0.clone())).next().expect("the chapter's cards are buttons");

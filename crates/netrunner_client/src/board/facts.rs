@@ -590,7 +590,7 @@ mod tests {
         for side in [Side::Corp, Side::Runner] {
             let view = netrunner_core::view::build_client_view(&state, &registry, side);
             let facts = install_facts(&view, wall, &registry).expect("on the board");
-            assert!(facts.contains(&"Has lost all its abilities but its printed subroutines (Hush)".to_string()), "{side:?}: {facts:?}");
+            assert!(facts.iter().any(|i| i == "Has lost all its abilities but its printed subroutines (Hush)"), "{side:?}: {facts:?}");
             assert_eq!(lost_abilities_words(&view, other, &registry), None);
         }
     }

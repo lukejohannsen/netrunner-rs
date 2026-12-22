@@ -24,6 +24,7 @@ use std::path::Path;
 
 use netrunner_core::cards::CardRegistry;
 use netrunner_core::decks::DeckFile;
+use netrunner_bots::Style;
 use netrunner_core::rules::{GameState, MatchRules, Side};
 use netrunner_session::coverage::sample_pool_card_ids;
 use netrunner_session::{Coverage, MatchHistory, MatchRecordHeader, Seat, Session, SessionStep};
@@ -57,6 +58,85 @@ fn deck_pair(config: &Config, registry: &CardRegistry, index: u32) -> Result<(St
     let (corp, runner) =
         decks::decks_for_match(&decks_dir, &config.corp_deck, &config.runner_deck, registry, config.format.into())?;
     Ok((format!("{}_vs_{}", config.corp_deck, config.runner_deck), corp, runner))
+}
+
+/// One game of `run`'s pass, as either path plays it. The two paths are
+/// methods of their own rather than `run`'s branches so each session,
+/// with the `GameState`s it carries, is a frame of its own: inline they
+/// brought `run`'s unoptimised frame to 528,229 bytes, past clippy's
+/// `large_unopt_stack_frames` threshold of 512,000 (rustc 1.102.0-beta.1).
+struct Game<'a> {
+    config: &'a Config,
+    registry: &'a CardRegistry,
+    state: GameState,
+    seed: u64,
+    corp_kind: BotKind,
+    runner_kind: BotKind,
+    corp_style: Style,
+    runner_style: Style,
+    corp_deck: &'a DeckFile,
+    runner_deck: &'a DeckFile,
+}
+
+impl Game<'_> {
+    fn play_index_path(self) -> Result<(MatchHistory, SessionStep, usize), Box<dyn std::error::Error>> {
+        let Game { config, registry, state, seed, corp_kind, runner_kind, corp_style, runner_style, corp_deck, runner_deck } = self;
+        // A rung is a `BotAgent`, and this path drives the index-based
+        // `Agent` shape; silently ignoring the flag would hand back a
+        // measurement of a bot nobody asked for.
+        if config.level_for(Side::Corp).is_some() || config.level_for(Side::Runner).is_some() {
+            return Err("--corp-level/--runner-level cannot be seated on the index path (drop --index-path)".into());
+        }
+        let corp = bots::make_driver(
+            corp_kind,
+            Side::Corp,
+            seed,
+            config.simulations,
+            &config.model,
+            corp_style,
+            config.knowledge(corp_deck),
+        )?;
+        let runner = bots::make_driver(
+            runner_kind,
+            Side::Runner,
+            seed.wrapping_add(1),
+            config.simulations,
+            &config.model,
+            runner_style,
+            config.knowledge(runner_deck),
+        )?;
+        let (_state, history, outcome) = SinglePlayerSession::new(state, registry.clone(), corp, runner).run_with_outcome();
+        let steps = history.len();
+        Ok((history, outcome, steps))
+    }
+
+    fn play_by_view(self) -> Result<(MatchHistory, SessionStep, usize), Box<dyn std::error::Error>> {
+        let Game { config, registry, state, seed, corp_kind, runner_kind, corp_style, runner_style, corp_deck, runner_deck } = self;
+        let setup = bots::AgentSetup::new(config.simulations);
+        let corp = bots::make_seat_agent(
+            config.level_for(Side::Corp),
+            corp_kind,
+            Side::Corp,
+            seed,
+            setup.clone().with_style(corp_style).with_knowledge(config.knowledge(corp_deck)),
+            &config.model,
+        )?
+        .expect("headless_kind never resolves to a kind without a BotAgent form");
+        let runner = bots::make_seat_agent(
+            config.level_for(Side::Runner),
+            runner_kind,
+            Side::Runner,
+            seed.wrapping_add(1),
+            setup.with_style(runner_style).with_knowledge(config.knowledge(runner_deck)),
+            &config.model,
+        )?
+        .expect("headless_kind never resolves to a kind without a BotAgent form");
+        let mut session = Session::new(state, registry.clone(), Seat::Agent(corp), Seat::Agent(runner));
+        let outcome = session.run();
+        let steps = session.steps() as usize;
+        let (_state, history) = session.into_parts();
+        Ok((history, outcome, steps))
+    }
 }
 
 pub fn run(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
@@ -101,60 +181,8 @@ pub fn run(config: &Config) -> Result<(), Box<dyn std::error::Error>> {
         let corp_style = config.style_for(Side::Corp, &corp_deck)?;
         let runner_style = config.style_for(Side::Runner, &runner_deck)?;
 
-        let (history, outcome, steps) = if config.index_path {
-            // A rung is a `BotAgent`, and this path drives the index-based
-            // `Agent` shape; silently ignoring the flag would hand back a
-            // measurement of a bot nobody asked for.
-            if config.level_for(Side::Corp).is_some() || config.level_for(Side::Runner).is_some() {
-                return Err("--corp-level/--runner-level cannot be seated on the index path (drop --index-path)".into());
-            }
-            let corp = bots::make_driver(
-                corp_kind,
-                Side::Corp,
-                seed,
-                config.simulations,
-                &config.model,
-                corp_style,
-                config.knowledge(&corp_deck),
-            )?;
-            let runner = bots::make_driver(
-                runner_kind,
-                Side::Runner,
-                seed.wrapping_add(1),
-                config.simulations,
-                &config.model,
-                runner_style,
-                config.knowledge(&runner_deck),
-            )?;
-            let (_state, history, outcome) = SinglePlayerSession::new(state, registry.clone(), corp, runner).run_with_outcome();
-            let steps = history.len();
-            (history, outcome, steps)
-        } else {
-            let setup = bots::AgentSetup::new(config.simulations);
-            let corp = bots::make_seat_agent(
-                config.level_for(Side::Corp),
-                corp_kind,
-                Side::Corp,
-                seed,
-                setup.clone().with_style(corp_style).with_knowledge(config.knowledge(&corp_deck)),
-                &config.model,
-            )?
-            .expect("headless_kind never resolves to a kind without a BotAgent form");
-            let runner = bots::make_seat_agent(
-                config.level_for(Side::Runner),
-                runner_kind,
-                Side::Runner,
-                seed.wrapping_add(1),
-                setup.with_style(runner_style).with_knowledge(config.knowledge(&runner_deck)),
-                &config.model,
-            )?
-            .expect("headless_kind never resolves to a kind without a BotAgent form");
-            let mut session = Session::new(state, registry.clone(), Seat::Agent(corp), Seat::Agent(runner));
-            let outcome = session.run();
-            let steps = session.steps() as usize;
-            let (_state, history) = session.into_parts();
-            (history, outcome, steps)
-        };
+        let game = Game { config, registry: &registry, state, seed, corp_kind, runner_kind, corp_style, runner_style, corp_deck: &corp_deck, runner_deck: &runner_deck };
+        let (history, outcome, steps) = if config.index_path { game.play_index_path()? } else { game.play_by_view()? };
 
         if config.verbose {
             println!("game {game_index:>5} seed {seed:<20} {matchup:<40} {steps:>6} steps  {}", describe(&outcome));

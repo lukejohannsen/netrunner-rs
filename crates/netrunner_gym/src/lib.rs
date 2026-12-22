@@ -23,6 +23,13 @@
 
 pub mod env;
 pub mod fixtures;
+// clippy's `large_unopt_stack_frames` (rustc 1.102.0-beta.1) counts the
+// function that `#[pymethods]` on `python::PyNetrunnerEnv` generates past
+// 512,000 bytes unoptimised. Generated code is nothing to split, and
+// an allow on the item does not reach what a macro puts beside it, so
+// the allow is on the module. `unknown_lints` keeps stable clippy,
+// which does not know the lint yet, quiet about its name.
+#[allow(unknown_lints, clippy::large_unopt_stack_frames)]
 mod python;
 
 pub use env::{NetrunnerEnv, Opponent, OutOfRangeIndex, StepOutcome, ACTION_SPACE_SIZE};

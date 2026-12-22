@@ -442,6 +442,16 @@ impl BotAgent for PlanningAgent {
     }
 }
 
+/// The state `action` leads to, or `None` where the engine refuses it.
+/// Its own function so the engine's `Result` and the tuple it carries,
+/// each the size of a `GameState`, are a frame of their own: inline at
+/// `Search::settle`'s two applications they brought its unoptimised
+/// frame to 613,945 bytes, past clippy's `large_unopt_stack_frames`
+/// threshold of 512,000 (rustc 1.102.0-beta.1).
+fn applied(state: &GameState, registry: &CardRegistry, action: PlayerAction) -> Option<GameState> {
+    apply_action(state, registry, action).ok().map(|(next, _)| next)
+}
+
 /// Where a settled state stands, for the line that reached it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum Standing {
@@ -570,16 +580,26 @@ impl Search<'_> {
                 return;
             }
             for (action, child) in children {
-                let mut line = steps.clone();
-                line.push(Step { expected: expected.clone(), action });
-                let (settled, standing) = self.settle(child, &mut line);
-                match standing {
-                    Standing::Open => next.push(Node { score: self.judged(&settled), state: settled, steps: line }),
-                    Standing::Ended => finished.push(Finished { score: self.score(&settled), steps: line }),
-                    Standing::Leaf => finished.push(Finished { score: self.leaf_score(&settled), steps: line }),
-                }
+                self.branch(&steps, &expected, action, child, next, finished);
             }
             return;
+        }
+    }
+
+    /// One of `expand`'s branches: `action` taken after `steps`, `child`
+    /// settled, and the line sorted into `next` or `finished`. Apart from
+    /// `expand` so the settled state, the size of a `GameState`, is a
+    /// frame of its own: inline, `expand`'s unoptimised frame came to
+    /// 522,985 bytes, past clippy's `large_unopt_stack_frames` threshold
+    /// of 512,000 (rustc 1.102.0-beta.1).
+    fn branch(&mut self, steps: &[Step], expected: &[PlayerAction], action: PlayerAction, child: GameState, next: &mut Vec<Node>, finished: &mut Vec<Finished>) {
+        let mut line = steps.to_vec();
+        line.push(Step { expected: expected.to_vec(), action });
+        let (settled, standing) = self.settle(child, &mut line);
+        match standing {
+            Standing::Open => next.push(Node { score: self.judged(&settled), state: settled, steps: line }),
+            Standing::Ended => finished.push(Finished { score: self.score(&settled), steps: line }),
+            Standing::Leaf => finished.push(Finished { score: self.leaf_score(&settled), steps: line }),
         }
     }
 
@@ -608,15 +628,15 @@ impl Search<'_> {
     /// the seat's next decision in its own turn, at the end of the turn,
     /// at a run, or at a decision only the opponent can make.
     fn settle(&mut self, mut state: GameState, steps: &mut Vec<Step>) -> (GameState, Standing) {
-        loop {
+        let standing = 'settle: loop {
             if matches!(state.phase, GamePhase::GameOver(_)) {
-                return (state, Standing::Ended);
+                break 'settle Standing::Ended;
             }
             if self.deciding && current_actor(&state) == Some(self.side) && state.is_resolution_blocked() {
-                return (state, Standing::Open);
+                break 'settle Standing::Open;
             }
             if state.active_run.is_some() {
-                return (state, Standing::Leaf);
+                break 'settle Standing::Leaf;
             }
             if state.pending_payment.as_ref().is_some_and(|payment| payment.side == self.side) {
                 // A parked payment of the seat's own is answered here, as
@@ -624,14 +644,14 @@ impl Search<'_> {
                 // the module docs. `None` when no chain of answers goes
                 // through, which `payment::could_ask` says cannot happen
                 // for a parked action.
-                let Some((_, path)) = self.answer_payment(&state, None) else { return (state, Standing::Leaf) };
+                let Some((_, path)) = self.answer_payment(&state, None) else { break 'settle Standing::Leaf };
                 for answer in path {
                     if steps.len() >= PLAN_MAX_LINE {
-                        return (state, Standing::Leaf);
+                        break 'settle Standing::Leaf;
                     }
                     let expected = netrunner_core::rules::legal_actions_for(&state, self.registry, self.side);
                     self.applications += expected.len() + 1;
-                    let Ok((next, _)) = apply_action(&state, self.registry, answer.clone()) else { return (state, Standing::Leaf) };
+                    let Some(next) = applied(&state, self.registry, answer.clone()) else { break 'settle Standing::Leaf };
                     steps.push(Step { expected, action: answer });
                     state = next;
                 }
@@ -640,14 +660,14 @@ impl Search<'_> {
             let turn_over = state.turn != self.root_turn
                 || matches!(state.phase, GamePhase::Action(side) | GamePhase::Discard { side, .. } | GamePhase::StartOfTurn(side) if side != self.side);
             match current_actor(&state) {
-                None => return (state, Standing::Ended),
+                None => break 'settle Standing::Ended,
                 // The seat's own turn's end, still resolving: a decision
                 // its discard step's triggers handed it (Phase 5 §35).
-                Some(actor) if actor == self.side && owes_its_turns_end(&state, self.side, self.root_turn) => return (state, Standing::Open),
+                Some(actor) if actor == self.side && owes_its_turns_end(&state, self.side, self.root_turn) => break 'settle Standing::Open,
                 Some(actor) if actor != self.side || turn_over => {
                     self.applications += 1;
-                    match apply_action(&state, self.registry, PlayerAction::PassPriority { side: actor }) {
-                        Ok((next, _)) => state = next,
+                    match applied(&state, self.registry, PlayerAction::PassPriority { side: actor }) {
+                        Some(next) => state = next,
                         // The opponent has to decide something — a
                         // choice a card of ours hands them — or the seat
                         // is asked something in the opponent's turn. The
@@ -655,19 +675,21 @@ impl Search<'_> {
                         // theirs, or one ply's. A yes-or-no of theirs is
                         // answered their best way and the line goes on
                         // (module docs).
-                        Err(_) => {
+                        None => {
                             if !turn_over
-                                && let Some(answered) = self.opponents_answer(&state)
+                                && let Some((answered, standing)) = self.opponents_answer(&state)
                             {
-                                return answered;
+                                state = answered;
+                                break 'settle standing;
                             }
-                            return (state, if turn_over { Standing::Ended } else { Standing::Leaf });
+                            break 'settle if turn_over { Standing::Ended } else { Standing::Leaf };
                         }
                     }
                 }
-                Some(_) => return (state, Standing::Open),
+                Some(_) => break 'settle Standing::Open,
             }
-        }
+        };
+        (state, standing)
     }
 
     /// The best chain of answers to the payment parked on `state`, and

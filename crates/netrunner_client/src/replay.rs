@@ -144,20 +144,31 @@ pub struct Replay {
     log_ends: Vec<usize>,
 }
 
+/// Every state of the record, the setup first and then one per entry,
+/// failing on the first action the engine no longer accepts. Apart from
+/// `Replay::load` so the engine's results, each the size of a
+/// `GameState`, are a frame of their own: inline they took 581,274 bytes
+/// of `load`'s unoptimised frame, past clippy's `large_unopt_stack_frames`
+/// threshold of 512,000 (rustc 1.102.0-beta.1).
+fn replayed(header: &MatchRecordHeader, entries: &[HistoryEntry], registry: &CardRegistry) -> Result<Vec<GameState>, ReplayError> {
+    let (setup, _events) = header.setup(registry).map_err(ReplayError::Setup)?;
+    let mut states = Vec::with_capacity(entries.len() + 1);
+    states.push(setup);
+    for (index, entry) in entries.iter().enumerate() {
+        let previous = states.last().expect("states starts with the setup");
+        let (next, _events) = apply_action(previous, registry, entry.action.clone())
+            .map_err(|error| ReplayError::Diverged { index, action: entry.action.clone(), error })?;
+        states.push(next);
+    }
+    Ok(states)
+}
+
 impl Replay {
     /// Replays the record from its header, failing on the first action the
     /// engine no longer accepts. Opens at the setup.
     pub fn load(header: &MatchRecordHeader, history: MatchHistory, registry: CardRegistry, side: Side, title: &str) -> Result<Self, ReplayError> {
-        let (setup, _events) = header.setup(&registry).map_err(ReplayError::Setup)?;
         let entries: Vec<HistoryEntry> = history.entries().to_vec();
-        let mut states = Vec::with_capacity(entries.len() + 1);
-        states.push(setup);
-        for (index, entry) in entries.iter().enumerate() {
-            let previous = states.last().expect("states starts with the setup");
-            let (next, _events) = apply_action(previous, &registry, entry.action.clone())
-                .map_err(|error| ReplayError::Diverged { index, action: entry.action.clone(), error })?;
-            states.push(next);
-        }
+        let states = replayed(header, &entries, &registry)?;
         let view = build_client_view(&states[0], &registry, side);
         let mut replay = Self {
             registry,
