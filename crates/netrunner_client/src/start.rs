@@ -468,7 +468,7 @@ mod tests {
         assert_eq!(menu.level(), Level::Veteran, "the Runner chair's suggestion");
         let panes = menu.panes();
         assert!(panes[1].1.contains("Corp"), "the opponent is now the Corp: {}", panes[1].1);
-        assert!(panes[2].2.contains(&"fast-advance".to_string()) && !panes[2].2.contains(&"pressure".to_string()), "{:?}", panes[2].2);
+        assert!(panes[2].2.iter().any(|i| i == "fast-advance") && !panes[2].2.iter().any(|i| i == "pressure"), "{:?}", panes[2].2);
         let choice = menu.choice().unwrap();
         assert_eq!(choice.human, Side::Runner);
         assert_eq!((choice.corp_deck.as_str(), choice.runner_deck.as_str()), ("discretion_advised", "stolen_goods"));

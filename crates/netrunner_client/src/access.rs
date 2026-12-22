@@ -289,7 +289,7 @@ mod tests {
         let access = Access::of(&view, &registry).expect("the Runner is being asked");
         assert_eq!(access.title(), "Accessing Send a Message");
         assert!(access.mandatory_steal);
-        assert!(access.facts().contains(&"An agenda — it must be stolen".to_string()));
+        assert!(access.facts().iter().any(|i| i == "An agenda — it must be stolen"));
         // The face is the printed card, so the numbers and the text are
         // all there without this module deciding any of it.
         assert_eq!(access.face.title, "Send a Message");
@@ -354,7 +354,7 @@ mod tests {
         let access = Access::of(&view, &registry).expect("still the Runner's decision");
         assert_eq!(access.remaining, 1);
         let facts = access.facts();
-        assert!(facts.contains(&"1 more card to access".to_string()), "{facts:?}");
+        assert!(facts.iter().any(|i| i == "1 more card to access"), "{facts:?}");
         assert!(facts.iter().any(|fact| fact.contains("may not steal or trash")), "{facts:?}");
     }
 
@@ -372,7 +372,7 @@ mod tests {
         };
         let access = Access::of(&view, &registry).expect("the Runner is the decider");
         assert_eq!(access.title(), "Send a Message asks the Runner to pay 2 credits");
-        assert!(access.facts().contains(&"You cannot afford it".to_string()));
+        assert!(access.facts().iter().any(|i| i == "You cannot afford it"));
     }
 
     /// Pass sorts last so a stray Enter cannot give a card away, and

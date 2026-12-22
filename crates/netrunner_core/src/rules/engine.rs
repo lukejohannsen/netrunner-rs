@@ -329,6 +329,99 @@ fn park_payment(
     (parked, vec![GameEvent::PaymentChoiceOffered { side }])
 }
 
+/// The handler `action` names, applied to `state`: the one `match` over
+/// `PlayerAction` that `apply_action_once` runs between its guards and its
+/// checkpoints. A function of its own so each arm's result is written
+/// straight into the return value: inline, every arm's
+/// `Result<(GameState, Vec<GameEvent>)>` took its own slot in
+/// `apply_action_once`'s unoptimised frame, 531,716 bytes in all, past
+/// clippy's `large_unopt_stack_frames` threshold (512,000, rustc
+/// 1.102.0-beta.1).
+fn resolve_action(
+    state: &GameState,
+    registry: &CardRegistry,
+    action: PlayerAction,
+) -> Result<(GameState, Vec<GameEvent>), RulesError> {
+    match action {
+        PlayerAction::GainCreditClick { side } => gain_credit_click(state, registry, side),
+        PlayerAction::DrawCardClick { side } => draw_card_click(state, registry, side),
+        PlayerAction::InstallCard { card_id, zone, slot, trash_first, host } => {
+            install_card(state, registry, card_id, zone, slot, trash_first, host)
+        }
+        PlayerAction::RezIce { ice } => rez_ice(state, registry, ice),
+        PlayerAction::InitiateRun { server } => initiate_run(state, registry, server),
+        PlayerAction::ContinueRun => continue_run(state, registry),
+        PlayerAction::JackOut => jack_out(state, registry),
+        PlayerAction::CompleteRun => complete_run(state, registry),
+        PlayerAction::PlayEvent { card_id } => play_event(state, registry, card_id),
+        PlayerAction::PlayOperation { card_id } => play_operation(state, registry, card_id),
+        PlayerAction::InstallHardware { card_id, host } => install_hardware(state, registry, card_id, host),
+        PlayerAction::InstallProgram { card_id, trash_first, host } => install_program(state, registry, card_id, trash_first, host),
+        PlayerAction::InstallResource { card_id, host } => install_resource(state, registry, card_id, host),
+        PlayerAction::InstallProgramOnIce { card_id, host, trash_first } => {
+            install_program_on_ice(state, registry, card_id, host, trash_first)
+        }
+        PlayerAction::BreakSubroutineWithClick { ice_id, subroutine_index } => {
+            break_subroutine_with_click(state, ice_id, subroutine_index, registry)
+        }
+        PlayerAction::EndTurn => turn::end_turn(state, registry),
+        PlayerAction::DiscardCard { card_id } => turn::discard_card(state, card_id, registry),
+        PlayerAction::KeepHand => setup::keep_hand(state, registry),
+        PlayerAction::TakeMulligan => setup::take_mulligan(state, registry),
+        PlayerAction::ActivateAbility { target, ability_index } => {
+            activate_ability(state, registry, target, ability_index)
+        }
+        PlayerAction::ActivateHandAbility { card_id, ability_index } => activate_hand_ability(state, registry, card_id, ability_index),
+        PlayerAction::AdvanceCard { target } => advance_card(state, registry, target),
+        PlayerAction::ScoreAgenda { target } => score_agenda(state, registry, target),
+        PlayerAction::RemoveTag => remove_tag(state, registry),
+        PlayerAction::PurgeVirusCounters => purge_virus_counters(state, registry),
+        PlayerAction::TrashResource { target } => trash_resource(state, registry, target),
+        PlayerAction::SelectCardToAccess { candidate } => {
+            select_card_to_access(state, registry, candidate)
+        }
+        PlayerAction::StealAgenda { card_id } => steal_agenda(state, registry, card_id),
+        PlayerAction::TrashAccessedCard { card_id } => {
+            trash_accessed_card(state, registry, card_id)
+        }
+        PlayerAction::PassAccessedCard { card_id } => {
+            pass_accessed_card(state, registry, card_id)
+        }
+        PlayerAction::PayAccessTrigger { card_id } => {
+            pay_access_trigger(state, registry, card_id)
+        }
+        PlayerAction::DeclineAccessTrigger { card_id } => {
+            decline_access_trigger(state, registry, card_id)
+        }
+        PlayerAction::PassPriority { side } => pass_priority_action(state, registry, side),
+        PlayerAction::SubmitCorpTraceBid { amount } => submit_corp_trace_bid(state, registry, amount),
+        PlayerAction::SubmitRunnerTraceBid { amount } => submit_runner_trace_bid(state, registry, amount),
+        PlayerAction::AcceptPendingPaidChoice { cost_option_index } => {
+            accept_pending_paid_choice(state, registry, cost_option_index)
+        }
+        PlayerAction::DeclinePendingPaidChoice => decline_pending_paid_choice(state, registry),
+        PlayerAction::ResolvePendingChoice { option_index } => resolve_pending_choice(state, registry, option_index),
+        PlayerAction::ToggleCardSelection { position } => toggle_card_selection(state, registry, position),
+        PlayerAction::ConfirmCardSelection => confirm_card_selection(state, registry),
+        PlayerAction::ChooseServerForPendingDecision { server } => {
+            choose_server_for_pending_decision(state, registry, server)
+        }
+        PlayerAction::ChooseTriggerToResolve { index } => {
+            choose_trigger_to_resolve(state, registry, index)
+        }
+        PlayerAction::ChooseNumber { amount } => {
+            let mut next = state.clone();
+            let events = pending_choice::resolve_choose_number(&mut next, registry, amount)?;
+            Ok((next, events))
+        }
+        PlayerAction::ChooseCardName { card } => {
+            let mut next = state.clone();
+            let events = pending_choice::resolve_choose_card_name(&mut next, registry, card)?;
+            Ok((next, events))
+        }
+    }
+}
+
 fn apply_action_once(
     state: &GameState,
     registry: &CardRegistry,
@@ -457,84 +550,7 @@ fn apply_action_once(
         }
         _ => (state, Vec::new()),
     };
-    let resolved = match action {
-        PlayerAction::GainCreditClick { side } => gain_credit_click(state, registry, side),
-        PlayerAction::DrawCardClick { side } => draw_card_click(state, registry, side),
-        PlayerAction::InstallCard { card_id, zone, slot, trash_first, host } => {
-            install_card(state, registry, card_id, zone, slot, trash_first, host)
-        }
-        PlayerAction::RezIce { ice } => rez_ice(state, registry, ice),
-        PlayerAction::InitiateRun { server } => initiate_run(state, registry, server),
-        PlayerAction::ContinueRun => continue_run(state, registry),
-        PlayerAction::JackOut => jack_out(state, registry),
-        PlayerAction::CompleteRun => complete_run(state, registry),
-        PlayerAction::PlayEvent { card_id } => play_event(state, registry, card_id),
-        PlayerAction::PlayOperation { card_id } => play_operation(state, registry, card_id),
-        PlayerAction::InstallHardware { card_id, host } => install_hardware(state, registry, card_id, host),
-        PlayerAction::InstallProgram { card_id, trash_first, host } => install_program(state, registry, card_id, trash_first, host),
-        PlayerAction::InstallResource { card_id, host } => install_resource(state, registry, card_id, host),
-        PlayerAction::InstallProgramOnIce { card_id, host, trash_first } => {
-            install_program_on_ice(state, registry, card_id, host, trash_first)
-        }
-        PlayerAction::BreakSubroutineWithClick { ice_id, subroutine_index } => {
-            break_subroutine_with_click(state, ice_id, subroutine_index, registry)
-        }
-        PlayerAction::EndTurn => turn::end_turn(state, registry),
-        PlayerAction::DiscardCard { card_id } => turn::discard_card(state, card_id, registry),
-        PlayerAction::KeepHand => setup::keep_hand(state, registry),
-        PlayerAction::TakeMulligan => setup::take_mulligan(state, registry),
-        PlayerAction::ActivateAbility { target, ability_index } => {
-            activate_ability(state, registry, target, ability_index)
-        }
-        PlayerAction::ActivateHandAbility { card_id, ability_index } => activate_hand_ability(state, registry, card_id, ability_index),
-        PlayerAction::AdvanceCard { target } => advance_card(state, registry, target),
-        PlayerAction::ScoreAgenda { target } => score_agenda(state, registry, target),
-        PlayerAction::RemoveTag => remove_tag(state, registry),
-        PlayerAction::PurgeVirusCounters => purge_virus_counters(state, registry),
-        PlayerAction::TrashResource { target } => trash_resource(state, registry, target),
-        PlayerAction::SelectCardToAccess { candidate } => {
-            select_card_to_access(state, registry, candidate)
-        }
-        PlayerAction::StealAgenda { card_id } => steal_agenda(state, registry, card_id),
-        PlayerAction::TrashAccessedCard { card_id } => {
-            trash_accessed_card(state, registry, card_id)
-        }
-        PlayerAction::PassAccessedCard { card_id } => {
-            pass_accessed_card(state, registry, card_id)
-        }
-        PlayerAction::PayAccessTrigger { card_id } => {
-            pay_access_trigger(state, registry, card_id)
-        }
-        PlayerAction::DeclineAccessTrigger { card_id } => {
-            decline_access_trigger(state, registry, card_id)
-        }
-        PlayerAction::PassPriority { side } => pass_priority_action(state, registry, side),
-        PlayerAction::SubmitCorpTraceBid { amount } => submit_corp_trace_bid(state, registry, amount),
-        PlayerAction::SubmitRunnerTraceBid { amount } => submit_runner_trace_bid(state, registry, amount),
-        PlayerAction::AcceptPendingPaidChoice { cost_option_index } => {
-            accept_pending_paid_choice(state, registry, cost_option_index)
-        }
-        PlayerAction::DeclinePendingPaidChoice => decline_pending_paid_choice(state, registry),
-        PlayerAction::ResolvePendingChoice { option_index } => resolve_pending_choice(state, registry, option_index),
-        PlayerAction::ToggleCardSelection { position } => toggle_card_selection(state, registry, position),
-        PlayerAction::ConfirmCardSelection => confirm_card_selection(state, registry),
-        PlayerAction::ChooseServerForPendingDecision { server } => {
-            choose_server_for_pending_decision(state, registry, server)
-        }
-        PlayerAction::ChooseTriggerToResolve { index } => {
-            choose_trigger_to_resolve(state, registry, index)
-        }
-        PlayerAction::ChooseNumber { amount } => {
-            let mut next = state.clone();
-            let events = pending_choice::resolve_choose_number(&mut next, registry, amount)?;
-            Ok((next, events))
-        }
-        PlayerAction::ChooseCardName { card } => {
-            let mut next = state.clone();
-            let events = pending_choice::resolve_choose_card_name(&mut next, registry, card)?;
-            Ok((next, events))
-        }
-    }?;
+    let resolved = resolve_action(state, registry, action)?;
 
     // Fire anything a dispatch had to queue because a trigger parked a
     // decision partway through (see `dispatcher::fire_plan`). Placed here,

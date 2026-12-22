@@ -971,7 +971,7 @@ impl Game {
                 self.tally.add(&entry);
                 self.entries.push(entry);
                 self.follow_run(&view);
-                self.view = Some(*view);
+                self.set_view(view);
                 self.follow_hand();
                 self.applied += 1;
                 self.clock = None;
@@ -995,7 +995,7 @@ impl Game {
                 let pass = lone_pass(&view, &self.registry).expect("matched above");
                 self.actions = ActionMap::build(&view, &self.registry);
                 self.prompt = Prompt::of(&view, &self.registry);
-                self.view = Some(*view);
+                self.set_view(view);
                 self.follow_hand();
                 self.awaiting = false;
                 Outcome::Submit(pass)
@@ -1006,7 +1006,7 @@ impl Game {
                 let pass = self.run_pass.pass(&view).expect("matched above");
                 self.actions = ActionMap::build(&view, &self.registry);
                 self.prompt = Prompt::of(&view, &self.registry);
-                self.view = Some(*view);
+                self.set_view(view);
                 self.follow_hand();
                 self.awaiting = false;
                 Outcome::Submit(pass)
@@ -1017,7 +1017,7 @@ impl Game {
                 let (action, _) = standing_answer(&view, &self.registry, &self.answers).expect("matched above");
                 self.actions = ActionMap::build(&view, &self.registry);
                 self.prompt = Prompt::of(&view, &self.registry);
-                self.view = Some(*view);
+                self.set_view(view);
                 self.follow_hand();
                 self.awaiting = false;
                 Outcome::Submit(action)
@@ -1030,7 +1030,7 @@ impl Game {
                 // A route under way takes its next step before the person
                 // is asked anything; the board still shows the view.
                 if let Some(step) = self.continue_break(&view) {
-                    self.view = Some(*view);
+                    self.set_view(view);
                     self.follow_hand();
                     self.awaiting = false;
                     return Outcome::Submit(step);
@@ -1038,7 +1038,7 @@ impl Game {
                 // A lesson teaches the pump and the break; a route would
                 // skip them.
                 self.breaks = if self.lesson.is_some() { Vec::new() } else { routes(&view, &self.registry) };
-                self.view = Some(*view);
+                self.set_view(view);
                 self.follow_hand();
                 self.awaiting = true;
                 Outcome::Redraw
@@ -1052,7 +1052,7 @@ impl Game {
                 Outcome::Nothing
             }
             MatchMessage::LessonComplete { view, outro } => {
-                self.view = Some(*view);
+                self.set_view(view);
                 self.follow_hand();
                 self.close_for_the_end();
                 if let Some(lesson) = &mut self.lesson {
@@ -1073,7 +1073,7 @@ impl Game {
                 self.transitions.clear();
                 self.trail = None;
                 self.follow_run(&view);
-                self.view = Some(*view);
+                self.set_view(view);
                 self.follow_hand();
                 self.awaiting = false;
                 self.actions = ActionMap::default();
@@ -1109,7 +1109,7 @@ impl Game {
                 self.applied = self.applied.saturating_sub(removed);
                 self.transitions.clear();
                 self.trail = None;
-                self.view = Some(*view);
+                self.set_view(view);
                 self.follow_hand();
                 self.awaiting = false;
                 self.actions = ActionMap::default();
@@ -1130,7 +1130,7 @@ impl Game {
                 Outcome::Redraw
             }
             MatchMessage::Ended { winner, reason, view, report, notice } => {
-                self.view = Some(*view);
+                self.set_view(view);
                 self.follow_hand();
                 self.close_for_the_end();
                 self.sounds.push(sound::ending(winner, self.side));
@@ -1241,6 +1241,15 @@ impl Game {
                 None
             }
         }
+    }
+
+    /// The board's view, out of the box a message carries it in. A method
+    /// of its own so the unboxed `ClientView`, 30,000 bytes, is a frame of
+    /// its own: inline, `message`'s ten arms that show a view each held
+    /// one, 608,954 bytes of unoptimised frame in all, past clippy's
+    /// `large_unopt_stack_frames` threshold of 512,000 (rustc 1.102.0-beta.1).
+    fn set_view(&mut self, view: Box<ClientView>) {
+        self.view = Some(*view);
     }
 
     /// Keeps the person's hand order with the view: what is in hand is
@@ -2208,7 +2217,7 @@ mod tests {
         game.apply(Intent::Message(MatchMessageRef(MatchMessage::Awaiting { view: Box::new(view) })));
         let labels_after = labels(&game);
         assert!(labels_after.iter().any(|l| l.ends_with(" 2nd")), "{labels_after:?}");
-        assert!(labels_after.contains(&"Confirm this order".to_string()), "{labels_after:?}");
+        assert!(labels_after.iter().any(|i| i == "Confirm this order"), "{labels_after:?}");
         assert!(labels_after.contains(&format!("Take {top} (top of R&D) back out")), "{labels_after:?}");
     }
 
